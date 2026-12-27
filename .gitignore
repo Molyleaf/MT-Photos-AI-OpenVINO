@@ -11,6 +11,7 @@ venv/
 .idea/
 .pytest_cache/
 .ruff_cache/
+torchinductor_*/
 
 models/insightface
 models/qa-clip
@@ -19,4 +20,6 @@ cache/
 example/
 
 server.log
+
+logs/
 

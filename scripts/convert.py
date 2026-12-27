@@ -67,8 +67,8 @@ def _import_conversion_dependencies() -> tuple[Any, Any, Any, Any]:
         import torch.nn as nn
         from transformers import AutoModel
     except ImportError as exc:
-        install_cmd = "pip install openvino torch transformers"
-        logging.error("Missing conversion dependencies. Install manually with: %s", install_cmd)
+        install_cmd = "uv sync --group convert"
+        logging.error("Missing conversion dependencies. Install with: %s", install_cmd)
         raise SystemExit(1) from exc
 
     return ov, torch, nn, AutoModel

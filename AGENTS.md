@@ -5,25 +5,24 @@
 > 严禁做这些事：**改接口语义、不按要求替换推理后端、非兼容性需求改 QA-CLIP 子库、线程/进程过度并发导致抖动、模型重复驻留导致内存暴涨、文档与依赖不一致**。
 >
 > 目标：产出 **行为稳定、响应兼容、资源可控、可回归验证** 的改动，而不是“看起来很优化”的改动。
-> 
-> 不要进行 `pip install -r requirements.txt` 验证
+>
+> 默认不执行联网重装依赖验证，本地验证优先复用已同步的 `.venv`（`uv run --no-config --no-sync`）。
 
 ---
 
 ## 1. 仓库事实与目录结构（先对齐背景）
 
-- 语言与运行时：**Python 3.14**（兼容 `>=3.13,<3.15`；目标平台：Windows Server + Debian 13 容器；统一由 `pyproject.toml` + `.python-version` + `uv.lock` 管理依赖，同时保持 `requirements.txt` / `text-clip/requirement.txt` / `image-clip/requirement.txt` 同步）。
+- 语言与运行时：**Python 3.14**（兼容 `>=3.13,<3.15`；目标平台：Windows Server + Debian 13 容器；全仓统一由根目录 `pyproject.toml` + `.python-version` + `uv.lock` 管理主服务、`text-clip`、`image-clip`、`convert` 与 `dev` 全部依赖组，不再保留过时的 `requirements.txt` / `requirement.txt`）。
 - Debian 容器镜像源基线：APT 使用 `https://mirrors.tuna.tsinghua.edu.cn/debian/`，PyPI 使用 `https://mirrors.tuna.tsinghua.edu.cn/pypi/web/simple`。
 - 硬件基线：Intel i7-11800H（AVX512 VNNI + Xe 核显，共享内存架构）。
 - 主服务入口：`app/server.py`（当前仓库中等效于历史 `server_openvino.py` 的实现入口）。
 - 主服务辅助模块：`app/bootstrap.py`（日志与启动配置）、`app/image_io.py`（上传图像解码/归一化）、`app/text_clip_proxy.py`（`/clip/txt` 代理转发）、`app/non_text_process.py`（`/app` 非文本模型统一子进程管理）；运行时配置聚合位于 `app/models/runtime_settings.py`。
-- Text-CLIP 独立服务入口：`text-clip/app/server.py`。
-- Windows 本地 CUDA Image-CLIP 并行子项目命令行入口：`image-clip/starter.py`；服务实现入口：`image-clip/app/server.py`；依赖文件为 `image-clip/requirement.txt`。
+- Text-CLIP 独立服务入口：`text-clip/app/server.py`（依赖由根 `pyproject.toml` 的 `text-clip` 组管理）。
+- Windows 本地 CUDA Image-CLIP 并行子项目命令行入口：`image-clip/starter.py`；服务实现入口：`image-clip/app/server.py`（依赖由根 `pyproject.toml` 的 `image-clip` 组管理）。
 - 模型编排：主服务使用 `app/models/`（入口 `app/models/runtime.py`，按 `clip_image.py`、`rapidocr_lib.py`、`insightface.py` 拆分）；独立 Text-CLIP 服务代码位于 `text-clip/app/models/`。
 - 模型转换：`scripts/convert.py`（QA-CLIP -> OpenVINO IR）。
 - 模型目录：`models/qa-clip/huggingface`、`models/qa-clip/openvino`、`models/qa-clip/openvino_fp32`、`models/insightface/models`。
 - Text-CLIP tokenizer 资源：`text-clip/app/models/QA-CLIP/clip`（保留 `bert_tokenizer.py` 与 `vocab.txt`）。
-- 配置存储：`app/config`。
 - 参考文件（对齐端点用）：`example/`。
 
 ---
@@ -279,10 +278,8 @@
 - 涉及模型后端、推理设备、量化策略、端点返回行为的改动，必须同步修改：
   - `AGENTS.md`
   - `README.md`
-  - `pyproject.toml` 与 `uv.lock`
-  - `requirements.txt`
-  - `image-clip/requirement.txt`（若改动独立 Windows CUDA Image-CLIP 子项目）
-  - `text-clip/requirement.txt`（若改动独立 Text-CLIP 容器）
+  - `image-clip/README.md`（若改动独立 Windows CUDA Image-CLIP 子项目）
+  - `pyproject.toml` 与 `uv.lock`（统一承载主服务、`text-clip`、`image-clip`、`convert`、`dev` 依赖组）
 - 若调整 RapidOCR 初始化行为，必须同步说明是否仍保持“仅覆盖 `engine_type=openvino`，其它全部使用上游默认配置”。
 
 ---
@@ -325,7 +322,7 @@
 - [ ] 是否保持 OCR 默认懒加载，且显式预热后会立即释放
 - [ ] 是否采用单进程 FastAPI 异步服务 + 有界批队列/阶段执行器，并规避线程过度订阅
 - [ ] Docker 构建上下文与最终镜像是否都排除了 Hugging Face snapshot、FP32 CLIP IR、InsightFace 运行时派生目录、无关模型分支和不必要驱动/`opencv-python*` 变体
-- [ ] 是否同步更新 `README.md`、`pyproject.toml`、`uv.lock`、`requirements.txt` 与 `text-clip/requirement.txt`
+- [ ] 是否同步更新 `README.md`、`pyproject.toml` 与 `uv.lock`
 
 ---
 
@@ -357,7 +354,7 @@
 - 独立 Text-CLIP 镜像固定使用 CPU；其基线依赖仅保留 Python/OpenVINO CPU 运行所需最小集合，不安装 Intel GPU runtime，也不映射 `/dev/dri`。
 - 主服务 Dockerfile 使用两阶段 `uv` 构建：builder 阶段从 `ghcr.io/astral-sh/uv:latest` 复制 `uv`，通过 `pyproject.toml` + `uv.lock` 执行 `uv sync --frozen --no-dev --no-install-project` 将依赖安装到 `/home/appuser/.venv`，并通过 `[tool.uv] exclude-dependencies` 在解析阶段即排除 `opencv-python` / `opencv-contrib-python*`，构建时断言最终仅存在 `opencv-python-headless`、包含 `onnxruntime-ep-openvino` 且不含 `albumentations`。由于 `insightface>=2.2` 已发布纯 Python wheel，主服务 builder 不再需要安装 `build-essential`。
 - 主服务 runtime 阶段只允许复制 builder 产出的瘦身 `.venv` 并加入 `PATH`，禁止再次执行依赖安装，并内置 `NO_ALBUMENTATIONS_UPDATE=1` 与 `OPENVINO_TELEMETRY_OPTOUT=1`。
-- 独立 Text-CLIP builder/runtime 同样使用 `uv` 两阶段构建，并显式断言镜像内不存在任何 `opencv-python*` 与 `six` Python 发行版；若未来依赖链意外带入 OpenCV 或 `six`，构建必须失败。
+- 独立 Text-CLIP builder/runtime 同样使用 `uv` 两阶段构建（通过 `pyproject.toml` + `uv.lock` 执行 `uv sync --frozen --only-group text-clip --no-install-project`），并显式断言镜像内仅含最小文本运行集，不存在任何 `opencv-python*`、`six`、`insightface`、`rapidocr`、`onnxruntime*` 或 `torch` Python 发行版；若未来依赖链意外带入无关包，构建必须失败。
 - builder 阶段应继续做无风险体积裁剪，例如移除 venv 中运行时不需要的 `include`/`share` 目录、`__pycache__`、测试目录、头文件与静态库；禁止通过删改运行时必须的共享库、模型文件或 Python 包来换取体积下降。
 - Docker 构建上下文与最终镜像都必须排除 `models/qa-clip/huggingface`、`models/qa-clip/openvino_fp32`、`models/insightface/_runtime_models`、`models/insightface/models/buffalo_l`，并进一步按镜像排除不相关的 QA-CLIP 分支：主服务镜像不得带入 `openvino_text_fp16.*`，Text-CLIP 镜像不得带入 `openvino_image_fp16.*` 或 InsightFace 模型。
 - 由于当前服务仅使用 OpenCV 的图像解码、色彩转换与 CPU `resize`/`warpAffine` 路径，镜像默认不包含 `libgl1`、`libsm6`、`libxext6`、`libxrender1`，也不包含 `mesa-vulkan-drivers`、`intel-media-va-driver-non-free`、VAAPI、oneVPL、QSV 相关媒体栈依赖。

@@ -9,6 +9,7 @@ __pycache__/
 server.log
 .pytest_cache/
 .ruff_cache/
+torchinductor_*/
 cache/
 example/
 image-clip/
@@ -20,9 +21,5 @@ models/qa-clip/openvino_fp32/
 models/qa-clip/openvino/openvino_image_fp16.bin
 models/qa-clip/openvino/openvino_image_fp16.xml
 Dockerfile
-pyproject.toml
-uv.lock
-.python-version
-requirements.txt
 sources.sid.list
 intel-gpu-runtime.pref

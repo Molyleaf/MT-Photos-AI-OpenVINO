@@ -6,7 +6,7 @@
 
 - 命令行启动入口：`image-clip/starter.py`
 - 服务实现入口：`image-clip/app/server.py`
-- 依赖文件：`image-clip/requirement.txt`
+- 依赖定义：根 `pyproject.toml` 中的 `[dependency-groups].image-clip`（由 `uv.lock` 统一锁定）
 - 模型：固定使用 `TencentARC/QA-CLIP-ViT-L-14`
 - 输出维度：固定 `768`
 
@@ -20,12 +20,10 @@
 ## 安装
 
 ```powershell
-python -m venv .venv
-.\.venv\Scripts\activate
-pip install -r image-clip\requirement.txt
+uv sync --frozen --only-group image-clip
 ```
 
-如果你已经单独安装了适配本机 CUDA 的 `torch`，继续安装其余依赖即可。
+如果你已经单独安装了适配本机 CUDA 的 `torch`，可直接按需复用对应环境运行。
 
 ## 环境变量
 

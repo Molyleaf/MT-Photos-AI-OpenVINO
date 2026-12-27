@@ -16,6 +16,7 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     UV_COMPILE_BYTECODE=0 \
     UV_LINK_MODE=copy \
     UV_PYTHON_DOWNLOADS=never \
+    UV_PROJECT_ENVIRONMENT=/home/appuser/.venv \
     APP_HOME=/home/appuser \
     VIRTUAL_ENV=/home/appuser/.venv \
     PATH=/home/appuser/.venv/bin:/home/appuser/.local/bin:$PATH
@@ -36,19 +37,18 @@ RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
     groupadd --gid "${APP_GID}" appgroup; \
     useradd --uid "${APP_UID}" --gid "${APP_GID}" --create-home --home-dir "${APP_HOME}" --shell /usr/sbin/nologin appuser
 
-COPY text-clip/requirement.txt /tmp/requirement.txt
+COPY pyproject.toml uv.lock .python-version /app/
 
 RUN --mount=type=cache,target=/root/.cache/uv,sharing=locked \
     set -eux; \
-    uv venv --no-python-downloads "${VIRTUAL_ENV}"; \
-    uv pip install --python "${VIRTUAL_ENV}/bin/python" -r /tmp/requirement.txt; \
+    uv sync --frozen --only-group text-clip --no-install-project; \
     rm -rf "${VIRTUAL_ENV}"/include "${VIRTUAL_ENV}"/share; \
     find "${VIRTUAL_ENV}" -type d -name '__pycache__' -prune -exec rm -rf '{}' +; \
     find "${VIRTUAL_ENV}" -type d \( -name 'tests' -o -name 'test' \) -prune -exec rm -rf '{}' +; \
     find "${VIRTUAL_ENV}" -type f \( -name '*.a' -o -name '*.h' -o -name '*.pyc' -o -name '*.pyo' \) -delete; \
     python -c "from importlib import metadata as m; names = sorted({(dist.metadata.get('Name') or '').lower() for dist in m.distributions() if (dist.metadata.get('Name') or '').lower().startswith('opencv')}); assert not names, names"; \
-    python -c "from importlib import metadata as m; names = {(dist.metadata.get('Name') or '').lower() for dist in m.distributions()}; assert 'six' not in names, sorted(names)"; \
-    rm -f /tmp/requirement.txt; \
+    python -c "from importlib import metadata as m; names = {(dist.metadata.get('Name') or '').lower() for dist in m.distributions()}; assert {'fastapi', 'numpy', 'openvino', 'pydantic', 'uvicorn'}.issubset(names), sorted(names); assert not (names & {'six', 'insightface', 'rapidocr', 'onnxruntime', 'onnxruntime-ep-openvino', 'torch'}), sorted(names)"; \
+    rm -f /app/pyproject.toml /app/uv.lock /app/.python-version; \
     chown -R appuser:appgroup "${APP_HOME}"
 
 FROM python:3.14-slim-trixie

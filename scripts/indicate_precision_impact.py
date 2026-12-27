@@ -40,7 +40,7 @@ def _import_openvino() -> Any:
     try:
         import openvino as ov
     except ImportError as exc:
-        logging.error("Missing analysis dependency. Install manually with: pip install openvino")
+        logging.error("Missing analysis dependency. Install with: uv sync")
         raise SystemExit(1) from exc
     return ov
 

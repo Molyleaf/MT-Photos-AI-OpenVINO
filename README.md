@@ -123,7 +123,7 @@ uv run python server.py
 
 启动后，客户端可统一访问主服务端口；主服务收到 `/clip/txt` 请求时会通过 `httpx` 异步连接池按 `TEXT_CLIP_SERVER_URL` 把原始请求体转发到独立 Text-CLIP 服务。
 
-如需在本地 Windows 开发机上单独跑 CUDA 版 Image-CLIP，可改用 `image-clip/` 子项目；该子项目使用独立依赖文件 `image-clip/requirement.txt`，可在仓库根目录直接执行 `uv run --group convert python image-clip\starter.py`，或进入 `image-clip\` 后执行 `python starter.py`。更完整的环境变量与冒烟说明见 [image-clip/README.md](image-clip/README.md)。
+如需在本地 Windows 开发机上单独跑 CUDA 版 Image-CLIP，可改用 `image-clip/` 子项目；该子项目使用根 `pyproject.toml` 中的 `image-clip` 依赖组，可在仓库根目录直接执行 `uv run --only-group image-clip python image-clip\starter.py`，或先执行 `uv sync --frozen --only-group image-clip` 后进入 `image-clip\` 运行 `python starter.py`。更完整的环境变量与冒烟说明见 [image-clip/README.md](image-clip/README.md)。
 
 如需手动执行 `uvicorn server:app`，请显式传入 `--port` / `--log-level`，例如 `uv run uvicorn server:app --host 0.0.0.0 --port 8060 --log-level info`。
 

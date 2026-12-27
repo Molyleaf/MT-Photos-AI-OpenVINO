@@ -9,6 +9,7 @@ __pycache__/
 server.log
 .pytest_cache/
 .ruff_cache/
+torchinductor_*/
 cache/
 example/
 image-clip/
