@@ -1,327 +1,190 @@
-# MT-Photos AI (OpenVINO)
+# MT-Photos AI OpenVINO (v2.0.0)
 
-主服务提供 OCR、图像向量（QA-CLIP）和人脸向量（InsightFace），并会把 `/clip/txt` 代理转发到独立部署的 `Text-CLIP` CPU 服务。仓库另外补充了一个仅面向本地 Windows 开发机的并行 `Image-CLIP` CUDA 子项目，目录为 `image-clip/`，不影响主服务 OpenVINO 实现。本文档仅保留最终用户部署、运行和配置说明。
+面向 [MT-Photos](https://mtmt.tech/) 的**单容器、纯 CPU、全模型常驻内存高并发** AI 统一推理服务。
 
-## 部署前准备
+v2.0.0 全面告别旧版 QA-CLIP、Intel 核显强绑定以及多容器拆分架构，升级为：
 
-- Python **3.14**（同时兼容 **3.13**，推荐使用 `uv` + `pyproject.toml` + `uv.lock` 管理依赖）
-- 已准备模型目录（至少包含）：
-  - `models/qa-clip/openvino`（主线 FP16 IR；主服务镜像只打包 `openvino_image_fp16.*`，Text-CLIP 镜像只打包 `openvino_text_fp16.*`）
-  - `models/qa-clip/openvino_fp32`（FP32 对照组 IR，仅供本地精度观测脚本使用；默认不会进入 Docker 构建上下文或任一运行时镜像）
-  - `models/qa-clip/huggingface`（仅 `scripts/convert.py` 和本地 Windows CUDA `image-clip/` 子项目需要；默认不会进入 Docker 构建上下文）
-  - `models/insightface/models/antelopev2`（主服务镜像需要；至少保留 `scrfd_10g_bnkps.onnx` 与 `glintr100.onnx`）
-- 主服务入口：`app/server.py`
-- 主服务仍由 `app/server.py` 暴露路由；同目录 `app/bootstrap.py`、`app/image_io.py`、`app/text_clip_proxy.py`、`app/non_text_process.py` 仅用于维护性拆分，不改变启动方式和接口语义
-- Text-CLIP 服务入口：`text-clip/app/server.py`
-- Windows 本地 CUDA Image-CLIP 子项目命令行入口：`image-clip/starter.py`
-- Windows 本地 CUDA Image-CLIP 子项目服务实现入口：`image-clip/app/server.py`
-- QA-CLIP 离线转换脚本：`scripts/convert.py`
-- 独立 Text-CLIP 服务已自带纯 Python 3 tokenizer 与词表资源，不再依赖 `six` 或主服务 `app/` 目录
-- 依赖基线已升级至现代版本：`openvino>=2026.5.0`、`onnxruntime>=1.32.0` + 插件式 `onnxruntime-ep-openvino>=1.9.0`、`insightface>=2.2`、`rapidocr>=3.10.1`、`opencv-python-headless>=5.1.0`、`numpy>=2.4.0,<2.6.0`、`fastapi>=0.168.0`、`pydantic>=2.14.0`、`uvicorn>=0.58.0`、`httpx>=0.29.0`；`pyproject.toml` 已通过 `uv` 排除 `opencv-python` 等 GUI 变体，确保仅安装 `opencv-python-headless`
+- **图文向量（`/clip/img` & `/clip/txt`）**：[**Google EmbeddingGemma 2**](https://huggingface.co/google/embeddinggemma-2)（[`onnx-community/embeddinggemma-2-ONNX`](https://huggingface.co/onnx-community/embeddinggemma-2-ONNX) INT8 `MatMulNBits`，768 维，100+ 语言与中文强语义检索）
+- **文字识别（`/ocr`）**：**RapidOCR `>=3.10.1`**（原生 OpenVINO CPU 后端，多实例常驻并行池）
+- **人脸识别（`/represent`）**：**InsightFace `>=2.2` (`antelopev2`)**（ONNX Runtime + 插件式 `onnxruntime-ep-openvino` CPU，多 worker 常驻并行池）
+- **单容器高并发调度**：取消独立 Text-CLIP 容器与单活模型切换，全部模型启动即预热常驻内存，四模态真正并发推理，**100% 保持 MT-Photos 客户端请求/响应 Schema 兼容**。
 
-## 运行时环境变量
+---
 
-以下仅保留当前仍支持且建议用户配置的环境变量。兼容别名、已固定为内部基线的变量，以及 `docker compose` 插值变量不再写入 README。
+## 核心特性
 
-### 主容器
+1. **纯 CPU 开箱即用（自动利用 AVX-512 VNNI / AVX-VNNI）**
+   - 镜像不含任何 Intel GPU / OpenCL / LevelZero 驱动依赖，无需映射 `/dev/dri` 或配置 `video`/`render` 用户组，可直接部署在普通 x86 服务器、双路 Xeon（如 `Silver 4310` AVX-512 VNNI）、NAS 或虚拟机上。
+   - EmbeddingGemma 2 采用块级 INT8 权重量化 + FP32 激活（避开官方 README 警示的 FP16 溢出 `NaN` 风险），OpenVINO CPU 后端自动调度 AVX-512 VNNI / AVX-VNNI 加速。
+2. **vLLM 风格常驻并行引擎**
+   - **图文共享单一主干**：`/clip/img` 第二阶段融合与 `/clip/txt` 共享同一份编译后的 `model_quantized.onnx`（立省 ~314 MB 内存），由基于 OpenVINO 原生 `start_async()` + C++ 回调的零阻塞 `AsyncOVInferPool` 跨流并发驱动。
+   - **文本连续动态微批**：`/clip/txt` 内置微批调度器（空闲时立即发射、突发并发 2 ms 窗口内动态合批至 `max_batch_size=16`，余弦相似度与单条推理严格一致 `1.000000`）。
+   - **四模态零互斥并行**：Embedding（默认 2 流）+ RapidOCR（默认 2 实例）+ InsightFace（默认 2 worker）全部常驻内存并启动预热，消除冷启动与切换重载延迟。
+3. **内置 OpenVINO 2026.5 精度与稳定性修复**
+   - **2D RoPE `position_ids` 补丁**：修复 OpenVINO 2026.5 ONNX 前端对 `com.microsoft::RotaryEmbedding` 偏移常量的误译（文本余弦相似度相对官方 PyTorch FP32 从 `0.839` 恢复至 **`0.99995`**，图像 **`0.9955`**）。
+   - **禁用 CPU `MatMulNBits` `.blob` 缓存**：规避 OpenVINO 2026.5 CPU 缓存反序列化导致二次启动输出 `NaN` 的上游缺陷。
 
-| 环境变量 | 说明 | 默认值 |
+---
+
+## 仓库目录结构
+
+```text
+.
+├── app/
+│   ├── __init__.py                 # 版本信息 (2.0.0)
+│   ├── config.py                   # 环境变量、日志、AVX-512 VNNI 检测、运行时配置
+│   ├── schemas.py                  # MT-Photos 客户端契约 Pydantic Schema
+│   ├── image_io.py                 # 纯 OpenCV 图像解码与归一化（含 GIF 首帧与 16-bit 降阶）
+│   ├── engine.py                   # 统一常驻引擎编排器（并行预热、并发准入、优雅停机）
+│   ├── server.py                   # FastAPI 服务入口 (uvicorn app.server:app)
+│   ├── embeddinggemma/
+│   │   ├── preprocess.py           # 纯 OpenCV/NumPy 等比 patch 预处理与模板构建
+│   │   ├── rope_patch.py           # OpenVINO 2D RotaryEmbedding 幂等修补
+│   │   └── engine.py               # AsyncOVInferPool + 文本连续微批 + 图像两阶段异步管道
+│   ├── rapidocr/
+│   │   └── engine.py               # RapidOCR 多实例常驻 OpenVINO CPU 池
+│   └── insightface/
+│       ├── align.py                # 本地 5 点 Umeyama 相似变换与 OpenCV 仿射对齐
+│       └── engine.py               # InsightFace antelopev2 多 worker 常驻 ORT+OV EP 池
+├── scripts/
+│   └── prepare_embeddinggemma2_onnx.py  # 下载精简 INT8 ONNX 并原地应用 2D RoPE 补丁
+├── tests/                          # pytest 单元测试与四模态并发回归
+├── Dockerfile                      # 单容器纯 CPU 构建文件 (Python 3.14 + Debian 13)
+├── docker-compose.example.yml      # 单容器部署示例
+├── pyproject.toml                  # uv 依赖与 ruff/pytest 配置
+└── sources.list                    # Debian 13 清华源
+```
+
+---
+
+## 快速部署（Docker）
+
+### 1. 直接使用 Docker Compose（推荐）
+
+参考 [docker-compose.example.yml](docker-compose.example.yml)：
+
+```yaml
+services:
+  mt-photos-ai-openvino:
+    image: molyleaf/mt-photos-ai-openvino:2.0.0
+    container_name: mt-photos-ai-openvino
+    init: true
+    security_opt:
+      - no-new-privileges:true
+    ports:
+      - "8060:8060"
+    environment:
+      API_AUTH_KEY: "mt_photos_ai_extra"
+      EMBEDDING_MAX_SOFT_TOKENS: "280"
+      EMBEDDING_NUM_STREAMS: "2"
+      TEXT_BATCH_MAX_SIZE: "16"
+      TEXT_BATCH_WAIT_MS: "2"
+      OCR_NUM_WORKERS: "2"
+      FACE_NUM_WORKERS: "2"
+      MAX_CONCURRENT_REQUESTS: "64"
+      PREWARM_MODELS: "true"
+      LOG_LEVEL: "WARNING"
+      PORT: "8060"
+    restart: unless-stopped
+```
+
+启动服务：
+
+```bash
+docker compose -f docker-compose.example.yml up -d
+```
+
+在 MT-Photos 后台将 **智能识别 API** 与 **CLIP 文本/图像 API** 全部指向同一地址即可（如 `http://<host>:8060`，Header `api-key` 对应 `API_AUTH_KEY`）。
+
+### 2. 从源码本地构建镜像
+
+1. 准备模型文件：
+   - **EmbeddingGemma 2 INT8 ONNX**（自动拉取并原地打 2D RoPE 补丁，约 517 MiB）：
+     ```bash
+     uv run --no-config python scripts/prepare_embeddinggemma2_onnx.py
+     ```
+   - **InsightFace `antelopev2`**：将 `scrfd_10g_bnkps.onnx` 与 `glintr100.onnx` 放置到 `models/insightface/models/antelopev2/`。
+   - **RapidOCR**：首次启动预热时按上游规则自动下载，无需手动预置。
+
+2. 构建镜像：
+   ```bash
+   DOCKER_BUILDKIT=1 docker build -t molyleaf/mt-photos-ai-openvino:2.0.0 .
+   ```
+
+---
+
+## 环境变量说明
+
+| 变量名 | 默认值 | 说明 |
 |---|---|---|
-| `API_AUTH_KEY` | API Key；为空或 `no-key` 时关闭鉴权 | `mt_photos_ai_extra` |
-| `CLIP_IMAGE_BATCH` | `/clip/img` 标准预处理后的微批上限 | `8` |
-| `CLIP_IMAGE_BATCH_WAIT_MS` | `/clip/img` 微批等待窗口，单位毫秒 | `5` |
-| `CLIP_INFERENCE_DEVICE` | `/clip/img` 使用的 OpenVINO 设备；请求 `AUTO/GPU` 时需要可用 GPU | 跟随 `INFERENCE_DEVICE` |
-| `INFERENCE_DEVICE` | 主容器默认 OpenVINO 设备 | `AUTO` |
-| `INFERENCE_EXEC_TIMEOUT` | 非文本任务执行超时，单位秒 | `max(30, INFERENCE_TASK_TIMEOUT)` |
-| `INFERENCE_QUEUE_MAX_SIZE` | `/clip/img`、`/ocr`、`/represent` 共享图片名额上限；运行时硬上限仍为 `10` | `10` |
-| `INFERENCE_QUEUE_TIMEOUT` | 非文本任务排队超时，单位秒 | 跟随 `INFERENCE_TASK_TIMEOUT` |
-| `INFERENCE_TASK_TIMEOUT` | 兼容旧配置的总超时基线；未单独设置时会派生排队/执行超时 | `10` |
-| `INSIGHTFACE_BATCH_WAIT_MS` | `/represent` recognition 聚合窗口，单位毫秒 | `5` |
-| `INSIGHTFACE_OV_DEVICE` | InsightFace OpenVINO EP 推理设备；支持 `AUTO` / `CPU` / `GPU` | `AUTO` |
-| `INSIGHTFACE_OV_ENABLE_OPENCL_THROTTLING` | 是否启用 OpenCL throttling | `false` |
-| `INSIGHTFACE_OV_NUM_THREADS` | InsightFace OpenVINO EP 线程数；`-1` 为运行时默认 | `-1` |
-| `LOG_LEVEL` | 日志级别；同时作用于 `mt_photos_ai.*` 与 `uvicorn.*` | `WARNING` |
-| `MODEL_PATH` | 模型根目录 | `<repo>/models` |
-| `NON_TEXT_IDLE_RELEASE_SECONDS` | 主容器非文本模型空闲释放窗口；`<=0` 表示关闭 | `60` |
-| `NON_TEXT_WORKER_STARTUP_TIMEOUT` | 非文本子进程冷启动就绪超时，单位秒 | `max(30, INFERENCE_EXEC_TIMEOUT, OCR_EXEC_TIMEOUT)` |
-| `OCR_EXEC_TIMEOUT` | OCR 执行超时，单位秒 | `max(30, INFERENCE_EXEC_TIMEOUT)` |
-| `OCR_MAX_CONCURRENT_REQUESTS` | OCR 应用层最大并发请求数；不会超过共享图片名额 | `4` |
-| `OCR_PREWARM_DELAY_SECONDS` | RapidOCR 一次性后台预热延迟，单位秒 | `1.0` |
-| `OCR_PREWARM_ENABLED` | 是否启用一次性后台 RapidOCR 预热 | `false` |
-| `OV_CACHE_DIR` | OpenVINO 编译缓存目录；当前主要作用于主服务自管的 OpenVINO 路径 | `<repo>/cache/openvino` |
-| `PORT` | 服务端口；同时影响镜像入口与健康检查 | `8060` |
-| `TEXT_CLIP_API_KEY` | 主服务转发 `/clip/txt` 时使用的上游 API Key；未设置时复用 `API_AUTH_KEY` | 跟随 `API_AUTH_KEY` |
-| `TEXT_CLIP_REQUEST_TIMEOUT` | 主服务转发 `/clip/txt` 的上游请求超时，单位秒 | `30` |
-| `TEXT_CLIP_SERVER_URL` | 独立 Text-CLIP 服务 URL；主服务会自动拼接 `/clip/txt`，并把请求体原样转发给上游 | `http://127.0.0.1:8061` |
+| `API_AUTH_KEY` | `mt_photos_ai_extra` | 请求头 `api-key` 鉴权密钥；设为 `no-key` 或空字符串关闭鉴权 |
+| `PORT` | `8060` | 服务监听端口 |
+| `LOG_LEVEL` | `WARNING` | 日志级别（`DEBUG` / `INFO` / `WARNING` / `ERROR`） |
+| `EMBEDDING_NUM_STREAMS` | `2`（>=4 核） | OpenVINO Embedding 并发流数（默认 2，兼顾单图延迟、双路 NUMA 亲和性与内存） |
+| `EMBEDDING_MAX_SOFT_TOKENS` | `280` | 图像最大视觉 soft token 预算（可选 `70 / 140 / 280 / 560 / 1120`；调低可成倍提速） |
+| `TEXT_CLIP_PROMPT_PREFIX` | `task: search result \| query: ` | 文本检索任务指令前缀（已以 `task:` 开头时不重复拼接） |
+| `TEXT_BATCH_MAX_SIZE` | `16` | `/clip/txt` 连续动态微批最大批大小 |
+| `TEXT_BATCH_WAIT_MS` | `2` | `/clip/txt` 微批聚合等待窗口（毫秒） |
+| `OCR_NUM_WORKERS` | `2`（>=4 核） | RapidOCR 常驻并行实例数 |
+| `FACE_NUM_WORKERS` | `2`（>=4 核） | InsightFace 常驻并行 worker 数 |
+| `FACE_INTRA_OP_THREADS` | 自动按核数均衡 | 每个 InsightFace worker 的 OpenVINO CPU 线程数 |
+| `MAX_CONCURRENT_REQUESTS` | `64` | 全局异步并发准入上限 |
+| `PREWARM_MODELS` | `true` | 启动时并行加载并预热全部模型，消除首请求冷启动 |
+| `MODEL_PATH` | `/models` | 模型根目录 |
+| `EMBEDDING_GEMMA2_MODEL_DIR` | `/models/embeddinggemma-2/onnx` | EmbeddingGemma 2 ONNX 目录 |
 
-### Text-CLIP 容器
+---
 
-| 环境变量 | 说明 | 默认值 |
-|---|---|---|
-| `API_AUTH_KEY` | API Key；为空或 `no-key` 时关闭鉴权 | `mt_photos_ai_extra` |
-| `LOG_LEVEL` | 日志级别；同时作用于 `mt_photos_ai.text_clip` 与 `uvicorn.*` | `WARNING` |
-| `MODEL_PATH` | 文本模型根目录 | `<repo>/models` |
-| `OV_CACHE_DIR` | Text-CLIP OpenVINO 编译缓存目录 | `<repo>/cache/openvino` |
-| `PORT` | Text-CLIP 服务端口；同时影响镜像入口与健康检查 | `8061` |
+## API 接口契约
 
-补充说明：
+所有业务端点（除 `GET /` 外）均校验请求头 `api-key`：
 
-- 开发机本地验证时，主服务建议把主要后端统一设为 `CPU`：`INFERENCE_DEVICE=CPU`、`CLIP_INFERENCE_DEVICE=CPU`、`INSIGHTFACE_OV_DEVICE=CPU`；如需走主服务 `/clip/txt` 代理，请同时把 `TEXT_CLIP_SERVER_URL` 设为本机 Text-CLIP 服务地址。
-- 主容器的 Vision-CLIP / OCR / InsightFace 统一由 `/app` 内的非文本子进程管理，按请求懒加载，并可按 `NON_TEXT_IDLE_RELEASE_SECONDS` 自动释放；Text-CLIP 容器启动即加载文本模型，进程存活期间常驻内存，不参与空闲释放或主容器 `/restart*`，主服务对 `/clip/txt` 只做原始请求体 HTTP 转发。
-- 主服务 `/clip/img` 的视觉 PPP 预处理固定为 `resize -> center crop -> BGR->RGB -> /255 -> mean/std -> NCHW`；如果需要重建 QA-CLIP IR，请执行 `uv run --group convert python scripts/convert.py` 以保持与当前“主线 FP16 + FP32 对照组”导出基线一致。
-- 如需评估主线 FP16 与 FP32 对照组之间的 embedding 保真度、结构差异和体积变化，直接执行 `uv run python scripts/indicate_precision_impact.py` 即可。
-- 主容器在 `/restart`、`/restart_v2`、`/restartV2`、`/restartv2` 或空闲释放完成后，会直接结束当前非文本子进程；匿名内存由子进程退出统一回收，下一次 `/clip/img`、`/ocr`、`/represent` 请求再按需重建新的非文本子进程与对应模型。
-- 当 `/represent`、`/clip/img`、`/ocr` 混合到达时，主服务会继续保持“单活非文本模型族”串行切换，但等待旧模型族退场的过程不会再阻塞整个事件循环；父进程现在还会按到达顺序做 FIFO 轮换，避免某一族请求在高并发下插队或长期饥饿。
-- 主服务会在非文本子进程退出后输出一条进程/cgroup 内存拆分日志，至少包含 `VmRSS/RssAnon/RssFile/RssShmem` 与 `cgroup_anon/cgroup_file/cgroup_shmem`，用于判断释放后剩余内存主要来自匿名内存、文件页缓存还是 shared memory。
-- InsightFace 现在会以低残留 ORT session 基线加载：关闭 CPU memory arena、关闭 memory pattern，并固定单 lane session `inter_op/intra_op` 线程数为 `1`。这会优先减少 `/represent` 卸载后的匿名内存残留，而不是追求极限吞吐。
-- `/restart`、`/restart_v2`、`/restartV2`、`/restartv2` 现已统一语义：同步释放当前非文本子进程，不重启主服务进程。
-- OCR 已升级至 `rapidocr>=3.10.1` 原生最简初始化：仅把 `Det/Cls/Rec.engine_type` 设为 `openvino`，其它全部使用上游默认配置。
-- 主服务和容器默认禁用 `albumentations` 在线版本检查（`NO_ALBUMENTATIONS_UPDATE=1`）和 OpenVINO 遥测（`OPENVINO_TELEMETRY_OPTOUT=1`），并在非文本子进程内按模型族懒导入重型推理依赖，避免离线/受限网络环境下子进程冷启动超时。
-- RapidOCR 会在首次加载 OCR 时按上游内置 URL 检查并下载默认模型；镜像不再内置 OCR 模型，因此首次 `/ocr` 在空缓存环境下需要联网，并且容器运行用户需要可写的 `rapidocr/models` 目录。
-- `PORT` 会同时影响容器入口和健康检查；如果修改它，请同步调整 `docker-compose.yml` 的 `ports:` 或 `docker run -p`。
-- 如果手动执行 `uvicorn server:app`，最早期的 uvicorn bootstrap 日志仍以 CLI `--log-level` 为准。
+| 端点 | 方法 | 请求格式 | 成功响应 Schema |
+|---|---|---|---|
+| `/` | `GET` | — | HTML 状态页 |
+| `/check` | `POST` | — | `{"result":"pass","title":"mt-photos-ai服务","help":"..."}` |
+| `/restart` `/restart_v2` `/restartV2` `/restartv2` | `POST` | — | `{"result":"pass"}`（常驻模式执行轻量 GC，不卸载热模型） |
+| `/clip/txt` | `POST` | JSON `{"text": "..."}` | `{"result": ["<16位小数>", ...]}`（768 维 L2 归一化） |
+| `/clip/img` | `POST` | `multipart/form-data` (`file`) | `{"result": ["<16位小数>", ...]}`（768 维 L2 归一化） |
+| `/ocr` | `POST` | `multipart/form-data` (`file`) | `{"result": {"texts":[...],"scores":[...],"boxes":[{"x","y","width","height"}]}}` |
+| `/represent` | `POST` | `multipart/form-data` (`file`) | `{"detector_backend":"insightface","recognition_model":"antelopev2","result":[{"embedding":[512],"facial_area":{"x","y","w","h"},"face_confidence":...}]}` |
 
-## Windows 本机部署
+---
 
-1. 同步虚拟环境（推荐 `uv`，自动匹配 `.python-version` 中声明的 Python `3.14`）：
+## 实测性能参考（`molyleaf/mt-photos-ai-openvino:2.0.0` 单容器）
 
-```powershell
-uv sync --frozen --no-dev
-```
+测试环境：Debian 13 单容器纯 CPU（无 `/dev/dri`，宿主 `Core Ultra 7 270K Plus`，默认 `EMBEDDING_NUM_STREAMS=2, OCR_NUM_WORKERS=2, FACE_NUM_WORKERS=2`）：
 
-如需运行模型转换脚本或本地开发测试：
+| 指标 | 实测值 |
+|---|---|
+| 镜像体积 | **~2.98 GB** |
+| 冷启动 + 四模态全量预热 | **~5.5 s** |
+| 全模型常驻内存 | **~5.05 GiB** |
+| 首请求 `/clip/txt`（预热后） | **~32 ms**（热态 ~25 ms） |
+| 首请求 `/clip/img`（280 soft tokens） | **~866 ms** |
+| 首请求 `/ocr` | **~125 ms** |
+| 首请求 `/represent`（6 张人脸） | **~220 ms** |
+| `/clip/txt` ×32 并发吞吐 | **~107–126 req/s** |
+| `/clip/img` ×12 并发吞吐 | **~1.70 img/s**（均摊 ~588 ms/图） |
+| 四模态 30 并发混合压测（16 文 + 6 图 + 4 OCR + 4 人脸） | **总耗时 ~4.69 s**，0 错误 |
 
-```powershell
-uv sync --frozen --group dev --group convert
-```
+> 若部署在双路 `2× Xeon Silver 4310`（24C48T，AVX-512 VNNI）上，默认 `EMBEDDING_NUM_STREAMS=2` 可天然 1:1 映射双路 NUMA 节点，推荐保留默认配置；若对图片索引吞吐要求更高，可将 `EMBEDDING_MAX_SOFT_TOKENS` 调至 `140` 或 `70`。
 
-2. （可选）设置环境变量：
+---
 
-```powershell
-$env:API_AUTH_KEY="your_secret_key"
-$env:INFERENCE_DEVICE="CPU"
-$env:CLIP_INFERENCE_DEVICE="CPU"
-$env:CLIP_IMAGE_BATCH="8"
-$env:INSIGHTFACE_OV_DEVICE="CPU"
-$env:TEXT_CLIP_SERVER_URL="http://127.0.0.1:8061"
-$env:LOG_LEVEL="INFO"
-```
-
-3. 如需使用 `/clip/txt`，先启动独立 Text-CLIP 服务：
-
-```powershell
-cd text-clip\app
-uv run python server.py
-```
-
-4. 如需使用主服务接口，再另开终端启动主服务：
-
-```powershell
-cd app
-uv run python server.py
-```
-
-启动后，客户端可统一访问主服务端口；主服务收到 `/clip/txt` 请求时会通过 `httpx` 异步连接池按 `TEXT_CLIP_SERVER_URL` 把原始请求体转发到独立 Text-CLIP 服务。
-
-如需在本地 Windows 开发机上单独跑 CUDA 版 Image-CLIP，可改用 `image-clip/` 子项目；该子项目使用根 `pyproject.toml` 中的 `image-clip` 依赖组，可在仓库根目录直接执行 `uv run --only-group image-clip python image-clip\starter.py`，或先执行 `uv sync --frozen --only-group image-clip` 后进入 `image-clip\` 运行 `python starter.py`。更完整的环境变量与冒烟说明见 [image-clip/README.md](image-clip/README.md)。
-
-如需手动执行 `uvicorn server:app`，请显式传入 `--port` / `--log-level`，例如 `uv run uvicorn server:app --host 0.0.0.0 --port 8060 --log-level info`。
-
-## Debian/Linux Docker 部署
-
-推荐宿主环境：
-
-- Debian 13（或兼容发行版）
-- Docker Engine 24+ 与 Docker Compose v2
-- Intel iGPU 场景下，宿主机可见 `/dev/dri`
-
-如需在 Debian 13 宿主或自定义镜像中补齐 Intel Xe 依赖，可参考：
+## 本地开发与测试
 
 ```bash
-apt-get update && apt-get install -y --no-install-recommends \
-  ca-certificates \
-  libdrm2 \
-  libglib2.0-0 \
-  libgomp1 \
-  libze1 \
-  ocl-icd-libopencl1 \
-  mesa-opencl-icd
+# 离线同步与代码检查
+uv run --no-config ruff check app scripts tests
+
+# 运行全量单元测试与四模态并发回归
+uv run --no-config pytest -v
+
+# 本地启动服务（注意使用包路径 app.server:app）
+uv run --no-config uvicorn app.server:app --host 0.0.0.0 --port 8060
 ```
 
-说明：
+## License
 
-- 参考 OpenVINO 与 Intel GPU 官方文档，容器内 OpenVINO GPU 运行时需要 `intel-opencl-icd` + Level Zero 运行库（Debian 包名 `libze-intel-gpu1`），以及 `libze1`/`ocl-icd-libopencl1`。
-- 主服务与 Text-CLIP 镜像均基于 `python:3.14-slim-trixie` 与 `uv` 两阶段构建，配合 BuildKit cache mount 与镜像级 `.dockerignore` 控制构建上下文与最终镜像体积。
-- 若服务日志出现 `available_devices=['CPU']`，即使 `/dev/dri` 可见，也通常意味着容器里缺少可用的 Intel GPU OpenVINO/OpenCL runtime，或 `/dev/dri` 并非真实的 Intel DRM render node。
-- 参考文档：
-  - OpenVINO GPU 设备配置与依赖：<https://docs.openvino.ai/2025/openvino-workflow/running-inference/inference-devices-and-modes/gpu-device.html>
-  - Intel Linux GPU Driver（OpenCL/Level Zero 运行时包）：<https://dgpu-docs.intel.com/driver/installation.html>
-
-### 方式一：docker compose
-
-1. 先准备镜像。`docker-compose.example.yml` 只引用 `image:`，不会在 `docker compose up` 时构建：
-
-```bash
-docker build -t mt-photos-ai-openvino .
-docker build -f text-clip/DockerFile-TextCLIP -t mt-photos-ai-text-clip .
-```
-
-如果镜像已经在本地存在，或你改为从镜像仓库拉取，可以跳过这一步。
-
-2. 准备配置文件：
-
-```bash
-cp docker-compose.example.yml docker-compose.yml
-```
-
-3. 按宿主机实际情况修改 `group_add` 中的 `video` / `render` GID（Debian 默认通常是 `44` / `109`）。
-
-4. 按需调整 `docker-compose.yml`：
-
-- 生产环境建议覆盖 `API_AUTH_KEY`
-- 主容器需要映射 `/dev/dri` 并设置正确的 `video/render` 组；`mt-photos-ai-text-clip` 固定走 CPU，不需要 `/dev/dri`
-- `mt-photos-ai-text-clip` 启动后会常驻加载文本模型；主服务请通过 `TEXT_CLIP_SERVER_URL=http://mt-photos-ai-text-clip:8061` 代理转发 `/clip/txt`
-- 有 Intel iGPU 且已映射 `/dev/dri` 时，主容器建议使用 `INFERENCE_DEVICE=AUTO`、`CLIP_INFERENCE_DEVICE=AUTO`、`INSIGHTFACE_OV_DEVICE=AUTO`
-- 如需修改服务监听端口，请同时调整 `PORT` 和 `ports:` 映射
-- 如需挂载自定义模型或自定义 OpenVINO cache 目录，再显式覆盖 `MODEL_PATH` / `OV_CACHE_DIR`
-- 首次 `/ocr` 若容器内还没有 RapidOCR 默认模型，会在线下载；离线环境请先完成一次带网络的 OCR 预热
-- 若 `/clip/img` 仍未跑满 GPU，可结合业务流量逐步调大 `CLIP_IMAGE_BATCH`，并保持 `CLIP_IMAGE_BATCH_WAIT_MS` 在个位数毫秒级，避免明显放大单请求尾延迟
-- 如需限制 OCR 首次冷加载带来的单次长尾，可显式设置 `OCR_EXEC_TIMEOUT=30`
-- `/represent` 当前固定为单 lane OpenVINO EP 推理 + 4 请求聚合预算；如需权衡吞吐与尾延迟，可只小幅调整 `INSIGHTFACE_BATCH_WAIT_MS`
-
-5. 启动服务：
-
-```bash
-docker compose up -d
-```
-
-6. 查看状态：
-
-```bash
-docker compose ps
-docker compose logs -f mt-photos-ai-openvino mt-photos-ai-text-clip
-```
-
-### 方式二：docker run
-
-先创建一个供两个容器互访的用户网络：
-
-```bash
-docker network create mt-photos-ai-net
-```
-
-```bash
-docker run -d \
-  --name mt-photos-ai-text-clip \
-  --network mt-photos-ai-net \
-  --init \
-  -p 8061:8061 \
-  -e API_AUTH_KEY=mt_photos_ai_extra \
-  -e LOG_LEVEL=WARNING \
-  -e PORT=8061 \
-  mt-photos-ai-text-clip
-
-docker run -d \
-  --name mt-photos-ai-openvino \
-  --network mt-photos-ai-net \
-  --init \
-  -p 8060:8060 \
-  --device /dev/dri:/dev/dri \
-  --group-add $(getent group video | cut -d: -f3) \
-  --group-add $(getent group render | cut -d: -f3) \
-  -e API_AUTH_KEY=mt_photos_ai_extra \
-  -e CLIP_IMAGE_BATCH=8 \
-  -e CLIP_INFERENCE_DEVICE=AUTO \
-  -e INFERENCE_DEVICE=AUTO \
-  -e INSIGHTFACE_OV_DEVICE=AUTO \
-  -e LOG_LEVEL=WARNING \
-  -e NON_TEXT_IDLE_RELEASE_SECONDS=60 \
-  -e OCR_EXEC_TIMEOUT=30 \
-  -e PORT=8060 \
-  -e TEXT_CLIP_SERVER_URL=http://mt-photos-ai-text-clip:8061 \
-  mt-photos-ai-openvino
-```
-
-如需自定义模型目录或 OpenVINO cache 目录，可继续追加 `-e MODEL_PATH=...`、`-e OV_CACHE_DIR=...`。如需修改任一服务的 `PORT`，请同步调整对应的 `-p <host_port>:<container_port>`。如果 Text-CLIP 容器使用了不同的鉴权密钥，请额外给主容器设置 `-e TEXT_CLIP_API_KEY=...`。
-
-### 容器内设备检查
-
-首次部署建议执行以下检查：
-
-```bash
-docker exec -it mt-photos-ai-openvino ls -l /dev/dri
-docker exec -it mt-photos-ai-openvino python -c "import openvino as ov; print(ov.Core().available_devices)"
-```
-
-若请求了 GPU 推理但容器内 GPU 设备不可用，服务会直接报错并终止启动。
-
-## RapidOCR 默认模型下载
-
-主服务不再随镜像内置 OCR 模型。`/ocr` 首次懒加载时会由 `rapidocr>=3.10.1` 按上游内置 `default_models.yaml` 自动检查并下载默认模型，运行时只额外把 `Det`、`Cls`、`Rec` 的 `engine_type` 改为 `openvino`。
-
-- 首次加载 OCR 时需要可访问上游内置模型 URL
-- Docker 镜像已预创建并授权 `rapidocr/models` 目录，容器内无需再手动挂载 `models/rapidocr`
-- 如需验证上游内置样例图片，可直接使用官方文档里的 `img_url=https://www.modelscope.cn/models/RapidAI/RapidOCR/resolve/master/resources/test_files/ch_en_num.jpg`
-
-## 冒烟检查
-
-推荐先在 Docker 容器内执行 InsightFace 专项冒烟：
-
-```bash
-docker build -f text-clip/DockerFile-TextCLIP -t mt-photos-ai-text-clip .
-docker build -t mt-photos-ai-openvino .
-docker run --rm -it \
-  -e INFERENCE_DEVICE=CPU \
-  -e CLIP_INFERENCE_DEVICE=CPU \
-  -e INSIGHTFACE_OV_DEVICE=CPU \
-  mt-photos-ai-openvino \
-  python scripts/smoke_insightface.py --device CPU
-```
-
-如宿主机已映射 Intel iGPU 的 `/dev/dri`，可进一步执行 GPU 冒烟：
-
-```bash
-docker run --rm -it \
-  --device /dev/dri:/dev/dri \
-  --group-add $(getent group video | cut -d: -f3) \
-  --group-add $(getent group render | cut -d: -f3) \
-  -e INFERENCE_DEVICE=CPU \
-  -e CLIP_INFERENCE_DEVICE=CPU \
-  -e INSIGHTFACE_OV_DEVICE=GPU \
-  mt-photos-ai-openvino \
-  python scripts/smoke_insightface.py --device GPU
-```
-
-脚本会校验：
-
-- `OpenVINOExecutionProvider` 仍是 detection/recognition 的首位 provider，且 `device_type` 与请求一致
-- InsightFace 运行事实已收敛到单 lane detector/recognition + 固定 CPU 预处理 + 最多 4 路预处理 worker + 默认 4 请求 admission/聚合上限
-- 运行时模型目录已经收敛到 `_runtime_models/models/antelopev2`
-- 本地 `/represent` pipeline 与原生 `FaceAnalysis.get` 的检测框、分数和 embedding 语义保持一致
-- 原生 detector.detect 与 batched recognition 路径均保持稳定
-- 并发 `/represent` 聚合路径与顺序 `/represent` 路径一致，不改变检测框、分数和 embedding 语义
-- `release_models_for_restart()` 后 face runtime 引用已释放，且能够重新加载
-
-如需专项验证混合 `/represent`、`/clip/img`、`/ocr` 请求的乱序到达与轻量压力场景，可直接运行：
-
-```bash
-python scripts/smoke_non_text_process.py --mixed-burst 24 --concurrency 6
-```
-
-该脚本会依次做顺序切换校验、`/represent -> /clip/img` 乱序回归、六种有序两两轮换校验，以及一个使用假子进程 worker 的轻量微压测，并输出各操作的平均延迟、P95 和 worker 重启次数。
-
-服务启动后，也可以再做基础端点检查：
-
-```bash
-curl -s http://127.0.0.1:8060/
-curl -s -X POST http://127.0.0.1:8060/check -H "api-key: mt_photos_ai_extra"
-curl -s -X POST http://127.0.0.1:8060/clip/txt -H "api-key: mt_photos_ai_extra" -H "Content-Type: application/json" -d '{"text":"smoke"}'
-curl -s -X POST http://127.0.0.1:8061/check -H "api-key: mt_photos_ai_extra"
-curl -s -X POST http://127.0.0.1:8061/clip/txt -H "api-key: mt_photos_ai_extra" -H "Content-Type: application/json" -d '{"text":"smoke"}'
-```
-
-除 `GET /` 外，业务端点在启用鉴权时都需要携带 `api-key` 请求头。
-
-## 许可证
-
-MIT License
+[LICENSE](LICENSE)
