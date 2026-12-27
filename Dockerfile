@@ -1,7 +1,7 @@
 # syntax=docker/dockerfile:1.7
 # Docker 24+/BuildKit will pick up Dockerfile.dockerignore to keep the main-image context minimal.
 
-FROM python:3.12-slim-trixie AS wheels-builder
+FROM python:3.14-slim-trixie AS builder
 
 WORKDIR /app
 
@@ -11,13 +11,16 @@ ARG APP_GID=1000
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
-    PIP_NO_COMPILE=1 \
-    PIP_DISABLE_PIP_VERSION_CHECK=1 \
-    PIP_INDEX_URL=https://mirrors.tuna.tsinghua.edu.cn/pypi/web/simple \
-    PIP_TRUSTED_HOST=mirrors.tuna.tsinghua.edu.cn \
+    UV_DEFAULT_INDEX=https://mirrors.tuna.tsinghua.edu.cn/pypi/web/simple \
+    UV_COMPILE_BYTECODE=0 \
+    UV_LINK_MODE=copy \
+    UV_PYTHON_DOWNLOADS=never \
+    UV_PROJECT_ENVIRONMENT=/home/appuser/.venv \
     APP_HOME=/home/appuser \
     VIRTUAL_ENV=/home/appuser/.venv \
     PATH=/home/appuser/.venv/bin:/home/appuser/.local/bin:$PATH
+
+COPY --from=ghcr.io/astral-sh/uv:latest /uv /usr/local/bin/uv
 
 RUN rm -f /etc/apt/sources.list \
     && rm -rf /etc/apt/sources.list.d/*
@@ -29,40 +32,25 @@ RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
     set -eux; \
     apt-get update; \
     apt-get install -y --no-install-recommends \
-        build-essential \
         ca-certificates; \
     groupadd --gid "${APP_GID}" appgroup; \
-    useradd --uid "${APP_UID}" --gid "${APP_GID}" --create-home --home-dir "${APP_HOME}" --shell /usr/sbin/nologin appuser; \
-    mkdir -p "${APP_HOME}/wheels"; \
-    python -m venv "${VIRTUAL_ENV}"
+    useradd --uid "${APP_UID}" --gid "${APP_GID}" --create-home --home-dir "${APP_HOME}" --shell /usr/sbin/nologin appuser
 
-COPY requirements.txt /tmp/requirements.txt
+COPY pyproject.toml uv.lock .python-version /app/
 
-RUN --mount=type=cache,target=/root/.cache/pip,sharing=locked \
+RUN --mount=type=cache,target=/root/.cache/uv,sharing=locked \
     set -eux; \
-    pip wheel --cache-dir /root/.cache/pip --wheel-dir "${APP_HOME}/wheels" --prefer-binary -r /tmp/requirements.txt; \
-    pip wheel --cache-dir /root/.cache/pip --wheel-dir "${APP_HOME}/wheels" --prefer-binary --no-deps opencv-python-headless; \
-    pip install --no-index --find-links="${APP_HOME}/wheels" -r /tmp/requirements.txt; \
-    if pip show opencv-python >/dev/null 2>&1; then pip uninstall -y opencv-python; fi; \
-    if pip show opencv-python-headless >/dev/null 2>&1; then pip uninstall -y opencv-python-headless; fi; \
-    if pip show opencv-contrib-python >/dev/null 2>&1; then pip uninstall -y opencv-contrib-python; fi; \
-    if pip show opencv-contrib-python-headless >/dev/null 2>&1; then pip uninstall -y opencv-contrib-python-headless; fi; \
-    pip install --no-index --find-links="${APP_HOME}/wheels" --force-reinstall --no-deps opencv-python-headless; \
-    rm -f "${APP_HOME}"/wheels/opencv_python-*.whl; \
-    rm -f "${APP_HOME}"/wheels/opencv_contrib_python-*.whl; \
-    rm -f "${APP_HOME}"/wheels/opencv_contrib_python_headless-*.whl; \
-    PY_SITE_PACKAGES="$(python -c "import sysconfig; print(sysconfig.get_paths()['purelib'])")"; \
-    rm -rf "${PY_SITE_PACKAGES}"/pip "${PY_SITE_PACKAGES}"/pip-*.dist-info "${PY_SITE_PACKAGES}"/wheel "${PY_SITE_PACKAGES}"/wheel-*.dist-info; \
+    uv sync --frozen --no-dev --no-install-project; \
     rm -rf "${VIRTUAL_ENV}"/include "${VIRTUAL_ENV}"/share; \
-    rm -f "${VIRTUAL_ENV}"/bin/pip "${VIRTUAL_ENV}"/bin/pip3 "${VIRTUAL_ENV}"/bin/pip3.12 "${VIRTUAL_ENV}"/bin/wheel; \
     find "${VIRTUAL_ENV}" -type d -name '__pycache__' -prune -exec rm -rf '{}' +; \
     find "${VIRTUAL_ENV}" -type d \( -name 'tests' -o -name 'test' \) -prune -exec rm -rf '{}' +; \
     find "${VIRTUAL_ENV}" -type f \( -name '*.a' -o -name '*.h' -o -name '*.pyc' -o -name '*.pyo' \) -delete; \
     python -c "from importlib import metadata as m; names = sorted({(dist.metadata.get('Name') or '').lower() for dist in m.distributions() if (dist.metadata.get('Name') or '').lower().startswith('opencv')}); assert names == ['opencv-python-headless'], names"; \
-    rm -f /tmp/requirements.txt; \
+    python -c "from importlib import metadata as m; names = {(dist.metadata.get('Name') or '').lower() for dist in m.distributions()}; assert 'onnxruntime-ep-openvino' in names, sorted(names); assert 'albumentations' not in names, sorted(names)"; \
+    rm -f /app/pyproject.toml /app/uv.lock /app/.python-version; \
     chown -R appuser:appgroup "${APP_HOME}"
 
-FROM python:3.12-slim-trixie
+FROM python:3.14-slim-trixie
 
 WORKDIR /app
 
@@ -72,9 +60,8 @@ ARG APP_GID=1000
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
-    PIP_DISABLE_PIP_VERSION_CHECK=1 \
-    PIP_INDEX_URL=https://mirrors.tuna.tsinghua.edu.cn/pypi/web/simple \
-    PIP_TRUSTED_HOST=mirrors.tuna.tsinghua.edu.cn \
+    NO_ALBUMENTATIONS_UPDATE=1 \
+    OPENVINO_TELEMETRY_OPTOUT=1 \
     APP_HOME=/home/appuser \
     VIRTUAL_ENV=/home/appuser/.venv \
     PATH=/home/appuser/.venv/bin:/home/appuser/.local/bin:$PATH \
@@ -109,7 +96,7 @@ RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
     chmod 777 /cache; \
     chown -R appuser:appgroup /app /cache /models "${APP_HOME}"
 
-COPY --from=wheels-builder --chown=appuser:appgroup /home/appuser/.venv /home/appuser/.venv
+COPY --from=builder --chown=appuser:appgroup /home/appuser/.venv /home/appuser/.venv
 
 RUN set -eux; \
     RAPIDOCR_MODEL_ROOT="$(python -c "import pathlib, rapidocr; print(pathlib.Path(rapidocr.__file__).resolve().parent / 'models')")"; \
@@ -131,7 +118,7 @@ RUN set -eux; \
     test ! -e /models/qa-clip/huggingface; \
     test ! -e /models/insightface/models/buffalo_l; \
     python -c "from importlib import metadata as m; names = sorted({(dist.metadata.get('Name') or '').lower() for dist in m.distributions() if (dist.metadata.get('Name') or '').lower().startswith('opencv')}); assert names == ['opencv-python-headless'], names"; \
-    for unwanted_pkg in clinfo intel-media-va-driver-non-free mesa-vulkan-drivers xserver-xorg-video-intel; do ! dpkg-query -W \"${unwanted_pkg}\" >/dev/null 2>&1; done
+    for unwanted_pkg in clinfo intel-media-va-driver-non-free mesa-vulkan-drivers xserver-xorg-video-intel; do ! dpkg-query -W "${unwanted_pkg}" >/dev/null 2>&1; done
 
 COPY --chown=appuser:appgroup app /app
 COPY --chown=appuser:appgroup scripts/smoke_insightface.py /app/scripts/smoke_insightface.py

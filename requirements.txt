@@ -1,13 +1,17 @@
 # QA-CLIP mainline IR lives in models/qa-clip/openvino/*_fp16 and the FP32 control group in models/qa-clip/openvino_fp32/*_fp32.
-numpy==2.3.5
-insightface==0.7.3
-fastapi
-pydantic
-openvino
-onnx
-rapidocr==3.8.0
-onnxruntime-openvino
-uvicorn
-python-multipart
-pyyaml
-transitions
+# Modern workflow: use `uv sync --frozen --no-dev` with pyproject.toml + uv.lock (Python 3.13/3.14).
+fastapi>=0.168.0
+httpx>=0.29.0
+insightface>=2.2
+numpy>=2.4.0,<2.6.0
+onnx>=1.24.0
+onnxruntime>=1.32.0
+onnxruntime-ep-openvino>=1.9.0
+opencv-python-headless>=5.1.0
+openvino>=2026.5.0
+pydantic>=2.14.0
+python-multipart>=0.0.37
+pyyaml>=6.0.5
+rapidocr>=3.10.1
+transitions>=0.9.3
+uvicorn>=0.58.0

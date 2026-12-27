@@ -6,8 +6,11 @@ __pycache__/
 .Python
 env/
 venv/
+.venv/
 .env
 .idea/
+.pytest_cache/
+.ruff_cache/
 
 models/insightface
 models/qa-clip
