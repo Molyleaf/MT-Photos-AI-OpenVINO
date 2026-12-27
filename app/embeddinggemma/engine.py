@@ -14,6 +14,8 @@ import openvino as ov
 from tokenizers import Tokenizer
 
 from app.config import (
+    DEFAULT_OPENAI_TEXT_CONTEXT_LENGTH,
+    DEFAULT_OPENAI_TEXT_PROMPT_PREFIX,
     DEFAULT_TEXT_CONTEXT_LENGTH,
     DEFAULT_TEXT_MAX_BATCH_TOKENS,
     EMBEDDING_DIMS,
@@ -222,6 +224,7 @@ class _TextBatchItem:
     ids: list[int]
     attention_mask: list[int]
     future: asyncio.Future[list[float]]
+    dimensions: int | None = None
 
 
 class _ContinuousTextBatcher:
@@ -275,7 +278,12 @@ class _ContinuousTextBatcher:
             await asyncio.gather(*list(self._inflight), return_exceptions=True)
         self._worker_task = None
 
-    async def encode_ids(self, ids: list[int]) -> list[float]:
+    async def encode_ids(
+        self,
+        ids: list[int],
+        *,
+        dimensions: int | None = None,
+    ) -> list[float]:
         if self._stopped:
             raise RuntimeError("EmbeddingGemma 2 text scheduler has been stopped.")
         if not ids:
@@ -289,6 +297,7 @@ class _ContinuousTextBatcher:
                 ids=ids,
                 attention_mask=[1] * len(ids),
                 future=future,
+                dimensions=dimensions,
             )
         )
         return await future
@@ -426,7 +435,11 @@ class _ContinuousTextBatcher:
             for idx, item in enumerate(batch):
                 if not item.future.done():
                     item.future.set_result(
-                        l2_normalize_embedding(raw[idx], expected_dim=EMBEDDING_DIMS)
+                        l2_normalize_embedding(
+                            raw[idx],
+                            expected_dim=EMBEDDING_DIMS,
+                            target_dim=item.dimensions,
+                        )
                     )
         except BaseException as exc:
             for item in batch:
@@ -448,6 +461,8 @@ class EmbeddingGemmaEngine:
         max_soft_tokens: int = 280,
         text_prompt_prefix: str = "task: search result | query: ",
         text_context_length: int = DEFAULT_TEXT_CONTEXT_LENGTH,
+        openai_text_prompt_prefix: str = DEFAULT_OPENAI_TEXT_PROMPT_PREFIX,
+        openai_text_context_length: int = DEFAULT_OPENAI_TEXT_CONTEXT_LENGTH,
         prefer_int8: bool = True,
         num_streams: int = 0,
         num_threads: int = 0,
@@ -460,6 +475,8 @@ class EmbeddingGemmaEngine:
         self._max_soft_tokens = max_soft_tokens
         self._text_prompt_prefix = text_prompt_prefix
         self._text_context_length = max(1, text_context_length)
+        self._openai_text_prompt_prefix = openai_text_prompt_prefix
+        self._openai_text_context_length = max(1, openai_text_context_length)
         self._prefer_int8 = prefer_int8
         self._num_streams = max(0, num_streams)
         self._num_threads = max(0, num_threads)
@@ -472,9 +489,14 @@ class EmbeddingGemmaEngine:
         self._vision_pool: AsyncOVInferPool | None = None
         self._fusion_pool: AsyncOVInferPool | None = None
         self._tokenizer: Tokenizer | None = None
+        self._vocab_size = 262144
         self._special_tokens = EmbeddingGemma2SpecialTokens()
         self._text_batcher: _ContinuousTextBatcher | None = None
         self.summary: dict[str, Any] = {}
+
+    @property
+    def vocab_size(self) -> int:
+        return self._vocab_size
 
     def load(self, *, prewarm: bool = True) -> dict[str, Any]:
         files = resolve_model_files(self._model_dir)
@@ -516,8 +538,11 @@ class EmbeddingGemmaEngine:
         self._fusion_pool = AsyncOVInferPool(fusion_compiled, name="eg2_fusion_text")
 
         tokenizer = Tokenizer.from_file(str(tokenizer_path))
-        tokenizer.enable_truncation(max_length=self._text_context_length)
+        tokenizer.enable_truncation(
+            max_length=max(self._text_context_length, self._openai_text_context_length)
+        )
         self._tokenizer = tokenizer
+        self._vocab_size = int(tokenizer.get_vocab_size())
 
         if prewarm:
             dummy_img = np.zeros((240, 320, 3), dtype=np.uint8)
@@ -567,6 +592,7 @@ class EmbeddingGemmaEngine:
             "fusion_text_nireq": self._fusion_pool.num_requests,
             "max_soft_tokens": self._max_soft_tokens,
             "text_context_length": self._text_context_length,
+            "openai_context_length": self._openai_text_context_length,
             "text_max_batch_size": self._text_max_batch_size,
             "text_max_batch_tokens": self._text_max_batch_tokens,
         }
@@ -593,6 +619,87 @@ class EmbeddingGemmaEngine:
         if self._text_batcher is None:
             raise RuntimeError("EmbeddingGemma 2 text scheduler is not initialized.")
         return await self._text_batcher.encode(text)
+
+    async def encode_openai_inputs_async(
+        self,
+        inputs: list[str] | list[list[int]],
+        *,
+        dimensions: int | None = None,
+    ) -> tuple[list[list[float]], int]:
+        """
+        Encode OpenAI `/v1/embeddings` inputs (strings or pre-tokenized token ID lists).
+        Uses length-sorted dispatch to minimize batch padding waste while preserving input order.
+        Returns `(embeddings, total_prompt_tokens)`.
+        """
+        if self._text_batcher is None or self._tokenizer is None:
+            raise RuntimeError("EmbeddingGemma 2 text scheduler is not initialized.")
+        if not inputs:
+            raise ValueError("inputs must not be empty.")
+        if dimensions is not None and (dimensions < 1 or dimensions > EMBEDDING_DIMS):
+            raise ValueError(f"dimensions must be between 1 and {EMBEDDING_DIMS}, got {dimensions}.")
+
+        tokenized: list[list[int]] = []
+        if isinstance(inputs[0], str):
+            if not all(isinstance(item, str) for item in inputs):
+                raise ValueError("All items in string embedding input list must be strings.")
+            formatted = [
+                format_query_text(str(item), self._openai_text_prompt_prefix)
+                for item in inputs
+            ]
+            # Offload large batch tokenization so Rust parallel tokenizers never stall the event loop.
+            total_chars = sum(len(text) for text in formatted)
+            if len(formatted) >= 16 or total_chars >= 4096:
+                encoded_batch = await asyncio.to_thread(self._tokenizer.encode_batch, formatted)
+            else:
+                encoded_batch = self._tokenizer.encode_batch(formatted)
+            for encoded in encoded_batch:
+                tokenized.append(
+                    truncate_token_ids(
+                        list(encoded.ids),
+                        max_length=self._openai_text_context_length,
+                        eos_token_id=self._special_tokens.eos_token_id,
+                    )
+                )
+        else:
+            vocab_size = self._vocab_size
+            for item_idx, raw_seq in enumerate(inputs):
+                if not isinstance(raw_seq, list) or not raw_seq:
+                    raise ValueError(f"input[{item_idx}] token list must not be empty.")
+                seq: list[int] = []
+                for token_id in raw_seq:
+                    if isinstance(token_id, bool) or not isinstance(token_id, int):
+                        raise ValueError(f"input[{item_idx}] contains non-integer token ID.")
+                    if token_id < 0 or token_id >= vocab_size:
+                        raise ValueError(
+                            f"Token ID {token_id} in input[{item_idx}] is out of vocabulary range [0, {vocab_size - 1}]."
+                        )
+                    seq.append(token_id)
+                tokenized.append(
+                    truncate_token_ids(
+                        seq,
+                        max_length=self._openai_text_context_length,
+                        eos_token_id=self._special_tokens.eos_token_id,
+                    )
+                )
+
+        prompt_tokens = sum(len(seq) for seq in tokenized)
+        if len(tokenized) == 1:
+            emb = await self._text_batcher.encode_ids(tokenized[0], dimensions=dimensions)
+            return [emb], prompt_tokens
+
+        # Longest-Job-First (LJF) dispatch across parallel streams eliminates tail stragglers
+        # on mixed-length batches and heterogeneous P/E-core CPUs while keeping output order intact.
+        order = sorted(range(len(tokenized)), key=lambda i: len(tokenized[i]), reverse=True)
+        sorted_embeddings = await asyncio.gather(
+            *(
+                self._text_batcher.encode_ids(tokenized[idx], dimensions=dimensions)
+                for idx in order
+            )
+        )
+        restored: list[list[float]] = [[] for _ in range(len(tokenized))]
+        for pos, orig_idx in enumerate(order):
+            restored[orig_idx] = sorted_embeddings[pos]
+        return restored, prompt_tokens
 
     async def encode_image_async(
         self,

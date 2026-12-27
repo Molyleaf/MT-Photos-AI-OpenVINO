@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import base64
 import json
 import logging
 import math
@@ -231,11 +232,26 @@ def truncate_token_ids(
     return list(ids[:max_length])
 
 
-def l2_normalize_embedding(vector: np.ndarray, expected_dim: int = EMBEDDING_DIMS) -> list[float]:
+def l2_normalize_embedding(
+    vector: np.ndarray,
+    expected_dim: int = EMBEDDING_DIMS,
+    *,
+    target_dim: int | None = None,
+) -> list[float]:
     arr = np.asarray(vector, dtype=np.float32).reshape(-1)
     if arr.shape[0] != expected_dim:
         raise RuntimeError(f"Invalid embedding dims: expected={expected_dim}, got={arr.shape[0]}")
+    if target_dim is not None:
+        if target_dim < 1 or target_dim > expected_dim:
+            raise ValueError(f"target_dim must be in [1, {expected_dim}], got {target_dim}")
+        arr = arr[:target_dim]
     norm = float(np.linalg.norm(arr))
     if norm > 0.0:
         arr = arr / norm
     return arr.astype(np.float32, copy=False).tolist()
+
+
+def encode_embedding_base64(embedding: list[float] | np.ndarray) -> str:
+    """Encode an embedding vector as OpenAI-compatible little-endian float32 Base64."""
+    raw = np.asarray(embedding, dtype="<f4").tobytes()
+    return base64.b64encode(raw).decode("ascii")

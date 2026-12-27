@@ -28,7 +28,11 @@ DEFAULT_TEXT_PROMPT_PREFIX = "task: search result | query: "
 EMBEDDING_NATIVE_MAX_CONTEXT_LENGTH = 8192
 EMBEDDING_ARCH_MAX_CONTEXT_LENGTH = 262144
 DEFAULT_TEXT_CONTEXT_LENGTH = EMBEDDING_NATIVE_MAX_CONTEXT_LENGTH
+DEFAULT_OPENAI_EMBEDDING_MODEL = "embeddinggemma-2"
+DEFAULT_OPENAI_TEXT_PROMPT_PREFIX = ""
+DEFAULT_OPENAI_TEXT_CONTEXT_LENGTH = EMBEDDING_NATIVE_MAX_CONTEXT_LENGTH
 DEFAULT_TEXT_MAX_BATCH_TOKENS = 8192
+OPENAI_MAX_EMBEDDING_INPUTS = 2048
 
 _KNOWN_LOGGER_NAMES = (
     LOG_NAMESPACE,
@@ -234,6 +238,7 @@ class ServerSettings:
     log_level_name: str
     log_level_value: int
     port: int
+    openai_embedding_model: str = DEFAULT_OPENAI_EMBEDDING_MODEL
 
 
 @dataclass(frozen=True, slots=True)
@@ -256,6 +261,8 @@ class EngineSettings:
     preprocess_workers: int
     max_concurrent_requests: int
     prewarm_models: bool
+    openai_text_prompt_prefix: str = DEFAULT_OPENAI_TEXT_PROMPT_PREFIX
+    openai_text_context_length: int = DEFAULT_OPENAI_TEXT_CONTEXT_LENGTH
     text_max_batch_tokens: int = DEFAULT_TEXT_MAX_BATCH_TOKENS
     embedding_num_threads: int = 0
     ocr_intra_op_threads: int = 0
@@ -272,11 +279,16 @@ def resolve_log_level() -> tuple[str, int]:
 
 def load_server_settings() -> ServerSettings:
     level_name, level_value = resolve_log_level()
+    openai_model = (
+        str(os.environ.get("OPENAI_EMBEDDING_MODEL_NAME", DEFAULT_OPENAI_EMBEDDING_MODEL)).strip()
+        or DEFAULT_OPENAI_EMBEDDING_MODEL
+    )
     return ServerSettings(
         api_auth_key=os.environ.get("API_AUTH_KEY", API_AUTH_KEY_DEFAULT),
         log_level_name=level_name,
         log_level_value=level_value,
         port=as_int(os.environ.get("PORT"), DEFAULT_SERVER_PORT),
+        openai_embedding_model=openai_model,
     )
 
 
@@ -358,6 +370,14 @@ def load_engine_settings() -> EngineSettings:
         preprocess_workers=max(2, min(16, as_int(os.environ.get("PREPROCESS_WORKERS"), cpu_count))),
         max_concurrent_requests=max(8, as_int(os.environ.get("MAX_CONCURRENT_REQUESTS"), 64)),
         prewarm_models=as_bool(os.environ.get("PREWARM_MODELS"), True),
+        openai_text_prompt_prefix=os.environ.get(
+            "OPENAI_EMBEDDING_PROMPT_PREFIX",
+            DEFAULT_OPENAI_TEXT_PROMPT_PREFIX,
+        ),
+        openai_text_context_length=as_context_length(
+            os.environ.get("OPENAI_EMBEDDING_CONTEXT_LENGTH"),
+            DEFAULT_OPENAI_TEXT_CONTEXT_LENGTH,
+        ),
         text_max_batch_tokens=max(
             512,
             as_int(os.environ.get("TEXT_BATCH_MAX_TOKENS"), DEFAULT_TEXT_MAX_BATCH_TOKENS),

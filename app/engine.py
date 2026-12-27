@@ -44,6 +44,8 @@ class ResidentAIEngine:
             max_soft_tokens=self.settings.max_soft_tokens,
             text_prompt_prefix=self.settings.text_prompt_prefix,
             text_context_length=self.settings.text_context_length,
+            openai_text_prompt_prefix=self.settings.openai_text_prompt_prefix,
+            openai_text_context_length=self.settings.openai_text_context_length,
             prefer_int8=self.settings.prefer_int8,
             num_streams=self.settings.embedding_num_streams,
             num_threads=self.settings.embedding_num_threads,
@@ -110,6 +112,20 @@ class ResidentAIEngine:
             raise RuntimeError("模型实例尚未初始化")
         async with self._admission_sem:
             return await self.embedding.encode_text_async(text)
+
+    async def get_openai_embeddings_async(
+        self,
+        inputs: list[str] | list[list[int]],
+        *,
+        dimensions: int | None = None,
+    ) -> tuple[list[list[float]], int]:
+        if not self._ready or self._admission_sem is None:
+            raise RuntimeError("模型实例尚未初始化")
+        async with self._admission_sem:
+            return await self.embedding.encode_openai_inputs_async(
+                inputs,
+                dimensions=dimensions,
+            )
 
     async def get_image_embedding_async(self, image: np.ndarray) -> list[float]:
         if not self._ready or self._admission_sem is None or self._preprocess_executor is None:
