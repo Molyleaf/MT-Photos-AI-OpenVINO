@@ -12,10 +12,10 @@
 
 ## 运行前提
 
-- Python `3.12`
+- Python `3.14`（同时兼容 `3.13`）
 - Windows 本地开发机
 - 已安装可用的 CUDA 版 PyTorch，且 `torch.cuda.is_available()` 返回 `True`
-- 可访问 `TencentARC/QA-CLIP-ViT-L-14`，或已通过仓库根目录的 `python scripts/convert.py` 预先落地 `models/qa-clip/huggingface`
+- 可访问 `TencentARC/QA-CLIP-ViT-L-14`，或已通过仓库根目录的 `uv run --group convert python scripts/convert.py` 预先落地 `models/qa-clip/huggingface`
 
 ## 安装
 

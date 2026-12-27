@@ -12,7 +12,7 @@
 
 ## 1. 仓库事实与目录结构（先对齐背景）
 
-- 语言与运行时：**Python 3.12**（目标平台：Windows Server + Debian 13 容器）。
+- 语言与运行时：**Python 3.14**（兼容 `>=3.13,<3.15`；目标平台：Windows Server + Debian 13 容器；统一由 `pyproject.toml` + `.python-version` + `uv.lock` 管理依赖，同时保持 `requirements.txt` / `text-clip/requirement.txt` / `image-clip/requirement.txt` 同步）。
 - Debian 容器镜像源基线：APT 使用 `https://mirrors.tuna.tsinghua.edu.cn/debian/`，PyPI 使用 `https://mirrors.tuna.tsinghua.edu.cn/pypi/web/simple`。
 - 硬件基线：Intel i7-11800H（AVX512 VNNI + Xe 核显，共享内存架构）。
 - 主服务入口：`app/server.py`（当前仓库中等效于历史 `server_openvino.py` 的实现入口）。
@@ -79,7 +79,7 @@
 
 ### 3.3 RapidOCR
 
-- 依赖固定：`rapidocr==3.8.0`。
+- 依赖基线：`rapidocr>=3.10.1`（当前锁定 `3.10.1`）。
 - 禁止使用：`rapidocr-openvino`。
 - 禁止对 RapidOCR 模型做量化或结构改写。
 - 必须使用 RapidOCR 内置后端选择能力，指定 **OpenVINO** 后端；初始化时只允许覆盖 `Det/Cls/Rec.engine_type=openvino`，其余配置全部保持上游默认值。
@@ -100,13 +100,14 @@
 
 ### 3.4 InsightFace
 
-- 固定为 **ONNX Runtime + OpenVINO Execution Provider**。
+- 固定为 **ONNX Runtime + 插件式 OpenVINO Execution Provider**（`onnxruntime>=1.32.0` + `onnxruntime-ep-openvino>=1.9.0`；通过 `register_execution_provider_library` 与 `SessionOptions.add_provider_for_devices` 显式绑定目标 OpenVINO 设备；同时保留对旧版内置 `onnxruntime-openvino` 的兼容路径）。
 - 识别模型固定为 `antelopev2`；禁止切回 `buffalo_l`。
-- InsightFace OpenVINO EP 的 `device_type` 基线为 `AUTO`；禁止继续把 `GPU_FP16` / `CPU_FP32` 直接透传给运行时；当 `AUTO` 且 GPU 可见时，运行时必须显式收敛到 `GPU`，并在日志里输出 `configured_device/runtime_device/preprocess_device/provider_runtime`。
-- 不允许 silent fallback 到 CPUExecutionProvider；OpenVINO EP 不可用时必须直接报错。
-- InsightFace OpenVINO EP 默认应显式传入 `cache_dir=<PROJECT_ROOT>/cache/openvino`，并把 `enable_opencl_throttling=false` 作为吞吐优先基线；需要保守模式时再通过环境变量覆盖。
+- InsightFace 依赖基线升级至 `insightface>=2.2`（纯 Python wheel，已将 `albumentations`/`cython`/`matplotlib` 移出基础依赖）；初始化 `FaceAnalysis` 时必须显式传入 `static_shape_sessions=False`，避免 `SCRFD` 派生新分辨率 session 时丢失已绑定的插件式 OpenVINO EP 或额外常驻一份检测 session。
+- InsightFace OpenVINO EP 的 `device_type` 基线为 `AUTO`；禁止继续把 `GPU_FP16` / `CPU_FP32` 直接透传给运行时；当 `AUTO` 且 GPU 可见时，运行时必须显式收敛到 `GPU`（插件 EP 绑定具体 `GPU` 设备节点，避免 `OpenVINOExecutionProvider.AUTO` 跨多设备不稳），并在日志里输出 `configured_device/runtime_device/bound_ov_devices/preprocess_device/provider_runtime`。
+- 不允许 silent fallback 到 CPUExecutionProvider；OpenVINO EP 不可用或请求设备不存在时必须直接报错。
+- InsightFace OpenVINO EP 默认应显式传入 `cache_dir=<PROJECT_ROOT>/cache/openvino`，并通过插件 EP 的 `load_config`（`{"GPU": {"PLUGIN_THROTTLE": "0"}}`）默认关闭 OpenCL throttling 作为吞吐优先基线；需要保守模式时再通过 `INSIGHTFACE_OV_ENABLE_OPENCL_THROTTLING=true` 覆盖。
 - InsightFace ORT session 必须采用低残留内存基线：默认关闭 `enable_cpu_mem_arena`、关闭 `enable_mem_pattern`，并固定单 lane session `inter_op/intra_op` 线程数为 `1`；目标优先级是 `/represent` unload 后匿名内存可回收，而不是极限吞吐。
-- 必须固定到新版 `FaceAnalysis(name=..., root=..., allowed_modules=..., providers=..., provider_options=...)` 初始化路径；禁止 compat dataclass、构造参数重试、source fallback、`set_providers` 后置修正。
+- 必须固定到新版 `FaceAnalysis(name=..., root=..., allowed_modules=..., providers=..., provider_options=..., sess_options=..., static_shape_sessions=False)` 初始化路径；禁止 compat dataclass、构造参数重试、source fallback、`set_providers` 后置修正。
 - InsightFace 运行时模型目录固定为 `<MODEL_PATH>/insightface/_runtime_models/models/antelopev2`；禁止再维护额外的兼容目录、双 root 或 source/runtime 回退。
 - InsightFace 必须支持 `INSIGHTFACE_OV_DEVICE=GPU|CPU|AUTO` 三种显式推理模式；无论推理设备取值为何，除 ORT OpenVINO EP 推理外，其余路径都应尽量委托 `insightface` 原生 CPU 实现：检测走 `det_model.detect`，识别特征提取走 `rec_model.get_feat`，且 OpenVINOExecutionProvider 必须保持首位 provider。
 - `/represent` 当前固定为**单个 detector/recognition lane**；检测保持单请求原生路径，允许扩的是按请求分组的人脸对齐与 recognition 入批前的 CPU 预处理并行度，禁止把 ORT/OpenVINO detection/recognition backend 直接扩成多 lane。
@@ -278,6 +279,7 @@
 - 涉及模型后端、推理设备、量化策略、端点返回行为的改动，必须同步修改：
   - `AGENTS.md`
   - `README.md`
+  - `pyproject.toml` 与 `uv.lock`
   - `requirements.txt`
   - `image-clip/requirement.txt`（若改动独立 Windows CUDA Image-CLIP 子项目）
   - `text-clip/requirement.txt`（若改动独立 Text-CLIP 容器）
@@ -288,25 +290,24 @@
 ## 10. 开发/自检命令（至少执行到可验证）
 
 - 开发机本地验证时，所有后端统一设为 `CPU`：`INFERENCE_DEVICE=CPU`、`CLIP_INFERENCE_DEVICE=CPU`、`INSIGHTFACE_OV_DEVICE=CPU`。
-- `py -3.12 -V`（确认 3.12）
-- 如需安装依赖，仅在明确允许联网安装时执行 `pip install -r requirements.txt`；默认不把它作为本仓库 Agent 自检步骤
-- `py -3.12 -m compileall app`
-- `py -3.12 -m compileall text-clip/app`
-- `py -3.12 -m compileall scripts`
-- `py -3.12 -m compileall image-clip`
-- `py -3.12 scripts/convert.py`
-- `py -3.12 scripts/indicate_precision_impact.py`
-- `cd image-clip && py -3.12 starter.py`
-- `py -3.12 scripts/smoke_image_clip.py --device cuda`（独立 Windows 本地 CUDA Image-CLIP 子项目）
-- `py -3.12 -m unittest discover -s scripts -p "test_*.py"`
-- `py -3.12 scripts/smoke_non_text_process.py --mixed-burst 24 --concurrency 6`
+- 依赖同步（仅在允许联网安装时执行）：`uv sync --frozen --group dev`（如需 `convert.py` 或 `image-clip`，追加 `--group convert`）。
+- `uv run --no-config python -V`（确认 3.14 / 3.13）
+- `uv run --no-config ruff check app text-clip/app image-clip scripts`
+- `uv run --no-config python -m compileall app text-clip/app scripts image-clip`
+- `uv run --no-config python -m pytest`（或 `uv run --no-config python -m unittest discover -s scripts -p "test_*.py"`）
+- `uv run --no-config python scripts/smoke_non_text_process.py --mixed-burst 24 --concurrency 6`
+- `uv run --no-config python scripts/smoke_insightface.py --device CPU`
+- `uv run --no-config --group convert python scripts/convert.py`
+- `uv run --no-config python scripts/indicate_precision_impact.py`
+- `cd image-clip && uv run --no-config --group convert python starter.py`
+- `uv run --no-config --group convert python scripts/smoke_image_clip.py --device cuda`（独立 Windows 本地 CUDA Image-CLIP 子项目）
 - `docker build -t mt-photos-ai-openvino .`
 - `docker build -f text-clip/DockerFile-TextCLIP -t mt-photos-ai-text-clip .`
 - `docker run --rm -it -e INFERENCE_DEVICE=CPU -e CLIP_INFERENCE_DEVICE=CPU -e INSIGHTFACE_OV_DEVICE=CPU mt-photos-ai-openvino python scripts/smoke_insightface.py --device CPU`
 - `uvicorn server:app --host 0.0.0.0 --port 8060`（在 `app/` 目录）
 - `uvicorn server:app --host 0.0.0.0 --port 8061`（在 `text-clip/app/` 目录）
-- 如需验证 `PORT` / `LOG_LEVEL` 这类由服务包装层处理的环境变量，可在 `app/` 目录执行 `py -3.12 server.py`；若继续手动执行 `uvicorn server:app`，需显式传 `--port` / `--log-level`
-- 如需验证独立 Text-CLIP 服务的 `PORT` / `LOG_LEVEL`，可在 `text-clip/app/` 目录执行 `py -3.12 server.py`
+- 如需验证 `PORT` / `LOG_LEVEL` 这类由服务包装层处理的环境变量，可在 `app/` 目录执行 `uv run python server.py`；若继续手动执行 `uvicorn server:app`，需显式传 `--port` / `--log-level`
+- 如需验证独立 Text-CLIP 服务的 `PORT` / `LOG_LEVEL`，可在 `text-clip/app/` 目录执行 `uv run python server.py`
 - 关键端点冒烟：主服务 `/check`、`/clip/txt`、`/clip/img`、`/ocr`、`/represent`；独立 Text-CLIP 服务 `/check`、`/clip/txt`
 
 ---
@@ -318,13 +319,13 @@
 - [ ] 是否保持所有端点语义与响应处理兼容（含 `msg` 字段规则）
 - [ ] QA-CLIP 是否固定为 ViT-L/14 且输出维度 768
 - [ ] QA-CLIP 转换是否满足“无双份内存常驻 + 原始 FP32 权重快照/本地 cache 复用 + 主线 `openvino/*_fp16` 与对照组 `openvino_fp32/*_fp32` 一次导出”
-- [ ] RapidOCR 是否为 `rapidocr==3.8.0`，且仅覆盖 `Det/Cls/Rec.engine_type=openvino`
-- [ ] InsightFace 是否使用 ORT + OpenVINO EP（仅推理）+ 原生 CPU 检测/识别预处理
+- [ ] RapidOCR 是否为 `rapidocr>=3.10.1`，且仅覆盖 `Det/Cls/Rec.engine_type=openvino`
+- [ ] InsightFace 是否使用 ORT + 插件式 OpenVINO EP（`onnxruntime-ep-openvino`，仅推理）+ 原生 CPU 检测/识别预处理
 - [ ] 是否遵守“Text-CLIP 独立 CPU 容器 + 主容器非文本单模型族串行切换”策略
 - [ ] 是否保持 OCR 默认懒加载，且显式预热后会立即释放
 - [ ] 是否采用单进程 FastAPI 异步服务 + 有界批队列/阶段执行器，并规避线程过度订阅
 - [ ] Docker 构建上下文与最终镜像是否都排除了 Hugging Face snapshot、FP32 CLIP IR、InsightFace 运行时派生目录、无关模型分支和不必要驱动/`opencv-python*` 变体
-- [ ] 是否同步更新 `README.md`、`requirements.txt` 与 `text-clip/requirement.txt`
+- [ ] 是否同步更新 `README.md`、`pyproject.toml`、`uv.lock`、`requirements.txt` 与 `text-clip/requirement.txt`
 
 ---
 
@@ -345,7 +346,7 @@
 
 ### 13.1 Debian 容器当前实践
 
-- 当前 Docker 基线镜像为 `python:3.12-slim-trixie`（Debian 13）。
+- 当前 Docker 基线镜像为 `python:3.14-slim-trixie`（Debian 13 + Python 3.14）。
 - APT 镜像固定为 `https://mirrors.tuna.tsinghua.edu.cn/debian/`，PyPI 镜像固定为 `https://mirrors.tuna.tsinghua.edu.cn/pypi/web/simple`。
 - `sources.list` 基线仅保留 `trixie`、`trixie-updates`、`trixie-security`；构建阶段允许临时增加 `sid` 源，仅用于安装 Intel GPU runtime 后立即清理。
 - 构建阶段使用 `apt-get install --no-install-recommends`，并清理 apt 索引。
@@ -354,11 +355,10 @@
 - 仓库应提供根 `.dockerignore`；在 Docker Engine 24+ / BuildKit 下，还应提供 `Dockerfile.dockerignore` 与 `text-clip/DockerFile-TextCLIP.dockerignore`，按镜像分别裁掉不相关的模型、源码和本地开发目录，避免无关大文件进入构建上下文。
 - 镜像内需包含 OpenVINO/OpenCL 运行基线依赖：`libdrm2`、`libze1`、`ocl-icd-libopencl1`、`mesa-opencl-icd`、`intel-opencl-icd`、`libze-intel-gpu1`，以及 Python/OpenCV 运行时基础库 `ca-certificates`、`libglib2.0-0`、`libgomp1`；`clinfo` 仅作为临时诊断工具，默认不随运行时镜像打包。
 - 独立 Text-CLIP 镜像固定使用 CPU；其基线依赖仅保留 Python/OpenVINO CPU 运行所需最小集合，不安装 Intel GPU runtime，也不映射 `/dev/dri`。
-- 主服务 Dockerfile 必须使用两阶段构建：builder 阶段在用户目录（当前基线 `/home/appuser/.venv` 与 `/home/appuser/wheels`）内安装编译链、预编译/下载 `requirements.txt` 及其传递依赖的 wheel，并在该用户目录内完成离线依赖安装。
-- 主服务 builder 阶段必须沿用“先卸载 `opencv-python` / `opencv-python-headless` / `opencv-contrib-python*`，再只回装 `opencv-python-headless`”的清洁安装链；若传递依赖带入其他 OpenCV Python wheel，必须在 builder 阶段一并卸载、清理 wheelhouse 中对应文件，并在构建时断言最终只剩 `opencv-python-headless`。
-- 主服务 runtime 阶段只允许复制 builder 产出的瘦身 `.venv` 并加入 `PATH`，禁止再次执行 `pip install`，也禁止把 `/home/appuser/wheels` 一并带入最终镜像。
-- 独立 Text-CLIP builder/runtime 都必须显式断言镜像内不存在任何 `opencv-python*` Python 发行版；若未来依赖链意外带入 OpenCV，构建必须失败，而不是把它静默打进 CPU-only 文本镜像。
-- builder 阶段应继续做无风险体积裁剪，例如移除 venv 中运行时不需要的 `pip`/`wheel` 包、`include`/`share` 目录、`__pycache__`、测试目录、头文件与静态库；禁止通过删改运行时必须的共享库、模型文件或 Python 包来换取体积下降。
+- 主服务 Dockerfile 使用两阶段 `uv` 构建：builder 阶段从 `ghcr.io/astral-sh/uv:latest` 复制 `uv`，通过 `pyproject.toml` + `uv.lock` 执行 `uv sync --frozen --no-dev --no-install-project` 将依赖安装到 `/home/appuser/.venv`，并通过 `[tool.uv] exclude-dependencies` 在解析阶段即排除 `opencv-python` / `opencv-contrib-python*`，构建时断言最终仅存在 `opencv-python-headless`、包含 `onnxruntime-ep-openvino` 且不含 `albumentations`。由于 `insightface>=2.2` 已发布纯 Python wheel，主服务 builder 不再需要安装 `build-essential`。
+- 主服务 runtime 阶段只允许复制 builder 产出的瘦身 `.venv` 并加入 `PATH`，禁止再次执行依赖安装，并内置 `NO_ALBUMENTATIONS_UPDATE=1` 与 `OPENVINO_TELEMETRY_OPTOUT=1`。
+- 独立 Text-CLIP builder/runtime 同样使用 `uv` 两阶段构建，并显式断言镜像内不存在任何 `opencv-python*` 与 `six` Python 发行版；若未来依赖链意外带入 OpenCV 或 `six`，构建必须失败。
+- builder 阶段应继续做无风险体积裁剪，例如移除 venv 中运行时不需要的 `include`/`share` 目录、`__pycache__`、测试目录、头文件与静态库；禁止通过删改运行时必须的共享库、模型文件或 Python 包来换取体积下降。
 - Docker 构建上下文与最终镜像都必须排除 `models/qa-clip/huggingface`、`models/qa-clip/openvino_fp32`、`models/insightface/_runtime_models`、`models/insightface/models/buffalo_l`，并进一步按镜像排除不相关的 QA-CLIP 分支：主服务镜像不得带入 `openvino_text_fp16.*`，Text-CLIP 镜像不得带入 `openvino_image_fp16.*` 或 InsightFace 模型。
 - 由于当前服务仅使用 OpenCV 的图像解码、色彩转换与 CPU `resize`/`warpAffine` 路径，镜像默认不包含 `libgl1`、`libsm6`、`libxext6`、`libxrender1`，也不包含 `mesa-vulkan-drivers`、`intel-media-va-driver-non-free`、VAAPI、oneVPL、QSV 相关媒体栈依赖。
 - Intel iGPU 固件属于宿主机职责；如宿主 Debian 13 需要固件，应在宿主机安装 `firmware-misc-nonfree`（兼容包名 `firmware-misc-non-free`），而不是打包进应用容器。
@@ -381,8 +381,15 @@
 - 非文本父进程管理器已修复混合输入死锁：当 `/represent` 尚未完成时，新到达的 `/clip/img` / `/ocr` 请求改为异步等待模型族切换，不再把事件循环卡在 `Condition.wait` 上。
 - 父进程模型族准入现已收敛为 FIFO 公平轮换，修复了多等待者竞争下的插队和潜在饥饿；对应回归新增了六种有序两两轮换测试、三族 round-robin 测试和轻量 mixed burst 压测脚本。
 
+### 13.4 全面升级与稳定性现代化修复（2026-12）
 
-### 13.4 `/dev/dri` Intel iGPU 上线验收
+- **根治非文本子进程冷启动超时**：主服务、非文本子进程入口与 Dockerfile 统一设置 `NO_ALBUMENTATIONS_UPDATE=1` 与 `OPENVINO_TELEMETRY_OPTOUT=1`，并将 `insightface`、`onnx`、`onnxruntime`、`rapidocr` 改为按需懒导入，杜绝 `/ocr` 等无关请求被 `albumentations` 联网检查拖死；子进程启动超时基线提升为 `max(30s, INFERENCE_EXEC_TIMEOUT, OCR_EXEC_TIMEOUT)`（支持 `NON_TEXT_WORKER_STARTUP_TIMEOUT` 覆盖），新增启动阶段进程存活轮询快速失败、超时兜底 `kill()` 防止 `single-process.lock` 泄漏，以及启动失败时重置 `_active_family`。
+- **修复运行时环境变量导入期固化**：`app/models/runtime_settings.py` 改为实时读取环境变量，避免单测或热配置场景下读取 `constants.py` 过时常量。
+- **全链路版本升级与 `uv` 工程现代化**：升级至 Python 3.14（兼容 3.13）、`openvino>=2026.5.0`、`onnxruntime>=1.32.0` + `onnxruntime-ep-openvino>=1.9.0`、`insightface>=2.2`（设置 `static_shape_sessions=False` 适配插件 EP 并避免双份检测 session）、`rapidocr>=3.10.1`、`opencv-python-headless>=5.1.0`、`numpy>=2.4.0,<2.6.0`、`fastapi>=0.168.0`、`pydantic>=2.14.0`、`uvicorn>=0.58.0`、`httpx>=0.29.0`；引入 `pyproject.toml` + `uv.lock` + `.python-version` + `ruff`，主服务与 Text-CLIP Dockerfile 切换为 `uv` 两阶段构建。
+- **异步代理与兼容清理**：`app/text_clip_proxy.py` 升级为 `httpx.AsyncClient` 连接池原生异步转发；`text-clip/app/models/QA-CLIP/clip/bert_tokenizer.py` 仅作 Python 3 兼容性精简（移除 `six` 及 Python 2 死分支，词表 `21128`、中英标点分词规则与输出 ID 完全不变，已由 `scripts/test_modernization_and_regressions.py` 回归锁定）。
+
+
+### 13.5 `/dev/dri` Intel iGPU 上线验收
 
 #### A. `docker-compose.yml` 必备参数
 
