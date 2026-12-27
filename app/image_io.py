@@ -1,6 +1,7 @@
+from __future__ import annotations
+
 import asyncio
 import logging
-from typing import Optional
 
 import cv2
 import numpy as np
@@ -9,7 +10,7 @@ from fastapi import UploadFile
 MAX_IMAGE_SIDE = 10000
 
 
-def decode_first_gif_frame(contents: bytes) -> tuple[Optional[np.ndarray], Optional[str]]:
+def decode_first_gif_frame(contents: bytes) -> tuple[np.ndarray | None, str | None]:
     buffer = np.frombuffer(contents, np.uint8)
     errors: list[str] = []
 
@@ -46,7 +47,7 @@ def normalize_uploaded_image(
     filename: str,
     logger: logging.Logger,
     max_image_side: int = MAX_IMAGE_SIDE,
-) -> tuple[Optional[np.ndarray], Optional[str]]:
+) -> tuple[np.ndarray | None, str | None]:
     if image.dtype == np.uint16:
         logger.info("文件 '%s' 是 16-bit 图像，正在转换为 8-bit。", filename)
         image = (image / 256).astype(np.uint8)
@@ -77,7 +78,7 @@ async def read_image_from_upload(
     *,
     logger: logging.Logger,
     max_image_side: int = MAX_IMAGE_SIDE,
-) -> tuple[Optional[np.ndarray], Optional[str]]:
+) -> tuple[np.ndarray | None, str | None]:
     """
     读取上传图像，按既有契约返回 (image, error_msg)。
     """
@@ -107,4 +108,4 @@ async def read_image_from_upload(
         )
     except Exception as exc:
         logger.error("读取图像 '%s' 时发生意外错误: %s", file.filename, exc, exc_info=True)
-        return None, f"处理图像时发生意外错误: {str(exc)}"
+        return None, f"处理图像时发生意外错误: {exc}"

@@ -1,6 +1,6 @@
 """当前服务入口与模型运行时共享的 Pydantic 模型。"""
 
-from typing import List
+from __future__ import annotations
 
 from pydantic import BaseModel
 
@@ -19,9 +19,9 @@ class OCRBox(BaseModel):
 
 
 class OCRResult(BaseModel):
-    texts: List[str]
-    scores: List[str]
-    boxes: List[OCRBox]
+    texts: list[str]
+    scores: list[str]
+    boxes: list[OCRBox]
 
 
 class FacialArea(BaseModel):
@@ -32,7 +32,7 @@ class FacialArea(BaseModel):
 
 
 class RepresentResult(BaseModel):
-    embedding: List[float]
+    embedding: list[float]
     facial_area: FacialArea
     face_confidence: float
 

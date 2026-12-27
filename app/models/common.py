@@ -1,3 +1,5 @@
+from __future__ import annotations
+
 import asyncio
 import ctypes
 import importlib
@@ -5,10 +7,11 @@ import logging
 import os
 import threading
 import time
+from collections.abc import Callable
 from concurrent.futures import Future
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Callable, List, Literal, Optional, Tuple
+from typing import Any, Literal
 
 import numpy as np
 import openvino as ov
@@ -72,7 +75,6 @@ def _prepare_windows_openvino_runtime() -> None:
     candidate_dirs: list[Path] = []
     for module_name, relative_dirs in (
         ("openvino", ("libs", "lib")),
-        ("onnxruntime", ("capi",)),
     ):
         try:
             module = importlib.import_module(module_name)
@@ -143,7 +145,7 @@ def _trim_process_memory() -> bool:
     return False
 
 
-def _drop_filesystem_page_cache(paths: List[Optional[Path]]) -> Tuple[int, int]:
+def _drop_filesystem_page_cache(paths: list[Path | None]) -> tuple[int, int]:
     if os.name == "nt":
         return 0, 0
 
@@ -177,7 +179,7 @@ def _drop_filesystem_page_cache(paths: List[Optional[Path]]) -> Tuple[int, int]:
     evicted_files = 0
     evicted_bytes = 0
     seen: set[str] = set()
-    candidates: List[Path] = []
+    candidates: list[Path] = []
     for raw_path in paths:
         if raw_path is None:
             continue
@@ -305,8 +307,8 @@ def _get_process_memory_snapshot() -> dict[str, int]:
     return snapshot
 
 
-def _normalize_openvino_devices(devices: Any) -> List[str]:
-    normalized: List[str] = []
+def _normalize_openvino_devices(devices: Any) -> list[str]:
+    normalized: list[str] = []
     for item in devices or []:
         device_name = str(item).strip().upper().strip("()")
         if device_name:
@@ -314,8 +316,8 @@ def _normalize_openvino_devices(devices: Any) -> List[str]:
     return normalized
 
 
-def _get_openvino_gpu_devices(devices: Any) -> List[str]:
-    gpu_devices: List[str] = []
+def _get_openvino_gpu_devices(devices: Any) -> list[str]:
+    gpu_devices: list[str] = []
     seen: set[str] = set()
     for device_name in _normalize_openvino_devices(devices):
         if not device_name.startswith("GPU") or device_name in seen:
@@ -325,8 +327,8 @@ def _get_openvino_gpu_devices(devices: Any) -> List[str]:
     return gpu_devices
 
 
-def _extract_explicit_gpu_devices(device_expr: str) -> List[str]:
-    requested: List[str] = []
+def _extract_explicit_gpu_devices(device_expr: str) -> list[str]:
+    requested: list[str] = []
     seen: set[str] = set()
     for token in str(device_expr or "").strip().upper().replace(":", ",").split(","):
         candidate = token.strip()
@@ -346,8 +348,8 @@ def _has_openvino_gpu_device(devices: Any) -> bool:
     return bool(_get_openvino_gpu_devices(devices))
 
 
-def _dedupe_preserve_order(tokens: List[str]) -> List[str]:
-    deduped: List[str] = []
+def _dedupe_preserve_order(tokens: list[str]) -> list[str]:
+    deduped: list[str] = []
     seen: set[str] = set()
     for token in tokens:
         if token in seen:
@@ -357,7 +359,7 @@ def _dedupe_preserve_order(tokens: List[str]) -> List[str]:
     return deduped
 
 
-def _split_openvino_device_expr(device_expr: str) -> List[str]:
+def _split_openvino_device_expr(device_expr: str) -> list[str]:
     normalized = str(device_expr or "").strip().upper()
     if not normalized:
         return []
@@ -462,7 +464,7 @@ def _resolve_non_text_openvino_runtime_device(
     return normalized
 
 
-def _get_compiled_model_execution_devices(compiled_model: Any) -> List[str]:
+def _get_compiled_model_execution_devices(compiled_model: Any) -> list[str]:
     if compiled_model is None:
         return []
     get_property = getattr(compiled_model, "get_property", None)
@@ -524,7 +526,7 @@ def _as_contiguous_bgr_uint8(image: Any, context: str) -> np.ndarray:
     return np.ascontiguousarray(image_array)
 
 
-def _to_channel_triplet(value: Any) -> List[float]:
+def _to_channel_triplet(value: Any) -> list[float]:
     if isinstance(value, (list, tuple, np.ndarray)):
         as_list = [float(item) for item in value]
         if len(as_list) == 1:
@@ -549,9 +551,9 @@ def _is_lock_contention_error(exc: OSError) -> bool:
 class _InterProcessFileLock:
     def __init__(self, path: Path) -> None:
         self.path = path
-        self._handle: Optional[Any] = None
+        self._handle: Any | None = None
 
-    def acquire(self, timeout: Optional[float], blocking: bool = True) -> bool:
+    def acquire(self, timeout: float | None, blocking: bool = True) -> bool:
         if self._handle is not None:
             return True
 
@@ -614,7 +616,7 @@ class _InterProcessFileLock:
 
 @dataclass(slots=True)
 class _OpenVinoPreprocessRunner:
-    compiled_model: Optional[ov.CompiledModel]
+    compiled_model: ov.CompiledModel | None
     input_port: Any
     output_port: Any
     runner_name: str
@@ -685,7 +687,7 @@ class _InferenceCancelled(RuntimeError):
 @dataclass(slots=True)
 class _ManagedLease:
     label: str
-    _callbacks: List[Callable[[], None]] = field(default_factory=list)
+    _callbacks: list[Callable[[], None]] = field(default_factory=list)
     _lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
     _released: bool = False
 
@@ -700,7 +702,7 @@ class _ManagedLease:
         future.add_done_callback(lambda _future: self.release())
 
     def release(self) -> None:
-        callbacks: List[Callable[[], None]]
+        callbacks: list[Callable[[], None]]
         with self._lock:
             if self._released:
                 return
@@ -731,7 +733,7 @@ class _AdmissionController:
             self._capacity = max(1, int(capacity))
             self._condition.notify_all()
 
-    def acquire(self, timeout: Optional[float]) -> bool:
+    def acquire(self, timeout: float | None) -> bool:
         deadline = None if timeout is None else time.monotonic() + max(0.0, float(timeout))
         with self._condition:
             while self._active >= self._capacity:
@@ -745,7 +747,7 @@ class _AdmissionController:
             self._active += 1
             return True
 
-    async def acquire_async(self, timeout: Optional[float]) -> bool:
+    async def acquire_async(self, timeout: float | None) -> bool:
         return await asyncio.to_thread(self.acquire, timeout)
 
     def release(self) -> None:
@@ -762,9 +764,9 @@ NonTextFamily = Literal["vision", "ocr", "face"]
 @dataclass(slots=True)
 class _ClipImageTask:
     payload: Any
-    future: Future
+    future: Future[Any]
     created_at: float
-    started_at: Optional[float] = None
+    started_at: float | None = None
     started_event: threading.Event = field(default_factory=threading.Event)
     cancel_requested: threading.Event = field(default_factory=threading.Event)
 
@@ -772,8 +774,8 @@ class _ClipImageTask:
 @dataclass(slots=True)
 class _FaceInferenceTask:
     payload: Any
-    future: Future
+    future: Future[Any]
     created_at: float
-    started_at: Optional[float] = None
+    started_at: float | None = None
     started_event: threading.Event = field(default_factory=threading.Event)
     cancel_requested: threading.Event = field(default_factory=threading.Event)

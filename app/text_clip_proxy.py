@@ -1,9 +1,10 @@
+from __future__ import annotations
+
 import json
-import socket
-import urllib.error
 import urllib.parse
-import urllib.request
-from typing import Any, Optional
+from typing import Any
+
+import httpx
 
 from bootstrap import TextClipProxySettings
 
@@ -78,42 +79,79 @@ class TextClipProxyClient:
         settings: TextClipProxySettings,
         *,
         api_key_header_name: str,
+        http_client: httpx.AsyncClient | None = None,
     ) -> None:
         self._settings = settings
         self._api_key_header_name = api_key_header_name
         self._endpoint_url = resolve_text_clip_endpoint_url(settings.server_url)
+        self._http_client = http_client
 
-    def forward_request(
-        self,
-        raw_body: bytes,
-        *,
-        content_type: Optional[str],
-    ) -> dict[str, Any]:
+    def _build_headers(self, content_type: str | None) -> dict[str, str]:
         headers = {
             "Content-Type": content_type or "application/json; charset=utf-8",
         }
         if self._settings.api_key and self._settings.api_key != "no-key":
             headers[self._api_key_header_name] = self._settings.api_key
+        return headers
 
-        request = urllib.request.Request(
-            self._endpoint_url,
-            data=raw_body,
-            headers=headers,
-            method="POST",
-        )
+    async def forward_request_async(
+        self,
+        raw_body: bytes,
+        *,
+        content_type: str | None,
+    ) -> dict[str, Any]:
+        headers = self._build_headers(content_type)
+        timeout = httpx.Timeout(self._settings.request_timeout_seconds)
         try:
-            with urllib.request.urlopen(
-                request,
-                timeout=self._settings.request_timeout_seconds,
-            ) as response:
-                status_code = int(getattr(response, "status", 200) or 200)
-                return decode_text_clip_response(response.read(), status_code=status_code)
-        except urllib.error.HTTPError as exc:
-            return decode_text_clip_response(exc.read(), status_code=int(exc.code))
-        except urllib.error.URLError as exc:
-            reason = getattr(exc, "reason", exc)
-            if isinstance(reason, (TimeoutError, socket.timeout)):
-                raise RuntimeError(
-                    f"独立 Text-CLIP 服务请求超时（>{self._settings.request_timeout_seconds}s）。"
-                ) from exc
-            raise RuntimeError(f"独立 Text-CLIP 服务不可达：{reason}") from exc
+            if self._http_client is not None:
+                response = await self._http_client.post(
+                    self._endpoint_url,
+                    content=raw_body,
+                    headers=headers,
+                    timeout=timeout,
+                )
+            else:
+                async with httpx.AsyncClient(timeout=timeout) as client:
+                    response = await client.post(
+                        self._endpoint_url,
+                        content=raw_body,
+                        headers=headers,
+                    )
+        except httpx.TimeoutException as exc:
+            raise RuntimeError(
+                f"独立 Text-CLIP 服务请求超时（>{self._settings.request_timeout_seconds}s）。"
+            ) from exc
+        except httpx.HTTPError as exc:
+            raise RuntimeError(f"独立 Text-CLIP 服务不可达：{exc}") from exc
+
+        return decode_text_clip_response(
+            response.content,
+            status_code=int(response.status_code),
+        )
+
+    def forward_request(
+        self,
+        raw_body: bytes,
+        *,
+        content_type: str | None,
+    ) -> dict[str, Any]:
+        headers = self._build_headers(content_type)
+        timeout = httpx.Timeout(self._settings.request_timeout_seconds)
+        try:
+            with httpx.Client(timeout=timeout) as client:
+                response = client.post(
+                    self._endpoint_url,
+                    content=raw_body,
+                    headers=headers,
+                )
+        except httpx.TimeoutException as exc:
+            raise RuntimeError(
+                f"独立 Text-CLIP 服务请求超时（>{self._settings.request_timeout_seconds}s）。"
+            ) from exc
+        except httpx.HTTPError as exc:
+            raise RuntimeError(f"独立 Text-CLIP 服务不可达：{exc}") from exc
+
+        return decode_text_clip_response(
+            response.content,
+            status_code=int(response.status_code),
+        )

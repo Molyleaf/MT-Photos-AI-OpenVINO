@@ -1,15 +1,18 @@
+from __future__ import annotations
+
 import asyncio
 import logging
 from contextlib import asynccontextmanager
-from typing import Optional
 
-from fastapi import FastAPI, UploadFile, File, Depends, HTTPException, Request, status
+import httpx
+from fastapi import Depends, FastAPI, File, HTTPException, Request, UploadFile, status
 from fastapi.responses import HTMLResponse
 from fastapi.security import APIKeyHeader
 
 from bootstrap import (
     LOG_NAMESPACE,
     configure_application_logging,
+    configure_runtime_environment,
     configure_standalone_logging,
     load_server_settings,
     startup_self_check_dri,
@@ -23,6 +26,7 @@ from models.schemas import (
 from non_text_process import NonTextProcessManager
 from text_clip_proxy import TextClipProxyClient
 
+configure_runtime_environment()
 configure_application_logging()
 
 LOGGER = logging.getLogger(f"{LOG_NAMESPACE}.server")
@@ -44,15 +48,19 @@ STATUS_PAGE_HTML = """<!DOCTYPE html>
 </body>
 </html>"""
 
+models_instance: NonTextProcessManager | None = None
+text_clip_http_client: httpx.AsyncClient | None = None
+
 
 def _build_text_clip_proxy_client() -> TextClipProxyClient:
     return TextClipProxyClient(
         load_server_settings().text_clip,
         api_key_header_name=API_KEY_NAME,
+        http_client=text_clip_http_client,
     )
 
 
-async def get_api_key(api_key_header: str = Depends(api_key_header)):
+async def get_api_key(api_key_header: str | None = Depends(api_key_header)) -> None:
     api_auth_key = load_server_settings().api_auth_key
     if not api_auth_key or api_auth_key == "no-key":
         return
@@ -62,9 +70,6 @@ async def get_api_key(api_key_header: str = Depends(api_key_header)):
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Invalid API key",
         )
-
-
-models_instance: Optional[NonTextProcessManager] = None
 
 
 def _require_models_instance() -> NonTextProcessManager:
@@ -79,7 +84,9 @@ def _mark_request_activity(models: NonTextProcessManager) -> None:
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    global models_instance
+    del app
+    global models_instance, text_clip_http_client
+    configure_runtime_environment()
     configure_application_logging()
     startup_self_check_dri(LOGGER)
     settings = load_server_settings()
@@ -87,6 +94,10 @@ async def lifespan(app: FastAPI):
         "应用启动：初始化非文本子进程管理器；非文本模型在独立子进程中按首次请求懒加载。Text-CLIP 代理上游=%s",
         settings.text_clip.server_url,
     )
+    http_client = httpx.AsyncClient(
+        limits=httpx.Limits(max_connections=32, max_keepalive_connections=16),
+    )
+    text_clip_http_client = http_client
     instance = NonTextProcessManager()
     models_instance = instance
     try:
@@ -95,6 +106,10 @@ async def lifespan(app: FastAPI):
         LOGGER.info("应用关闭：正在释放所有模型。")
         instance_to_release = models_instance
         models_instance = None
+        client_to_close = text_clip_http_client
+        text_clip_http_client = None
+        if client_to_close is not None:
+            await client_to_close.aclose()
         if instance_to_release is not None:
             await asyncio.to_thread(instance_to_release.release_all_models)
 
@@ -102,7 +117,7 @@ async def lifespan(app: FastAPI):
 app = FastAPI(
     title="MT-Photos AI 统一服务",
     description="一个基于 OpenVINO 加速的、用于照片分析的高性能统一AI服务。\n https://github.com/Molyleaf/MT-Photos-AI-OpenVINO",
-    version="2.2.0",
+    version="2.3.0",
     lifespan=lifespan,
 )
 
@@ -138,8 +153,7 @@ async def clip_text_proxy_endpoint(request: Request):
     content_type = request.headers.get("content-type")
     try:
         proxy_client = _build_text_clip_proxy_client()
-        return await asyncio.to_thread(
-            proxy_client.forward_request,
+        return await proxy_client.forward_request_async(
             request_body,
             content_type=content_type,
         )

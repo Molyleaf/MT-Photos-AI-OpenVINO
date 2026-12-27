@@ -1,43 +1,45 @@
+from __future__ import annotations
+
 import asyncio
 import time
 from abc import ABC, abstractmethod
 from concurrent.futures import Future, ThreadPoolExecutor
 from pathlib import Path
-from typing import Any, List, Optional
+from typing import Any
 
 import cv2
 import numpy as np
 import openvino as ov
 
-from .common import _ClipImageTask, _ManagedLease, NonTextFamily, _as_contiguous_bgr_uint8
+from .common import NonTextFamily, _as_contiguous_bgr_uint8, _ClipImageTask, _ManagedLease
 from .constants import (
+    _CLIP_IMAGE_MEAN,
+    _CLIP_IMAGE_STD,
     CLIP_EMBEDDING_DIMS,
     CLIP_IMAGE_RESOLUTION,
     LOG,
-    _CLIP_IMAGE_MEAN,
-    _CLIP_IMAGE_STD,
 )
 
 
 class ClipImageMixin(ABC):
-    core: Optional[ov.Core]
+    core: ov.Core | None
     qa_clip_path: Path
     _clip_inference_device: str
     _clip_remote_context: Any
     _stopping: bool
-    _clip_image_dispatch_loop: Optional[asyncio.AbstractEventLoop]
-    _clip_image_queue: Optional[asyncio.Queue[Optional[_ClipImageTask]]]
+    _clip_image_dispatch_loop: asyncio.AbstractEventLoop | None
+    _clip_image_queue: asyncio.Queue[_ClipImageTask | None] | None
     _clip_image_loop_ready: Any
-    _shared_cpu_executor: ThreadPoolExecutor
+    _shared_cpu_executor: ThreadPoolExecutor | None
     _clip_image_batch_size: int
     _clip_image_batch_wait_seconds: float
     _queue_capacity: int
     _queue_timeout_seconds: int
     _execution_timeout_seconds: int
     _clip_vision_load_lock: Any
-    _clip_vision_model: Optional[ov.CompiledModel]
+    _clip_vision_model: ov.CompiledModel | None
     _clip_vision_ppp: Any
-    _clip_vision_request: Optional[ov.InferRequest]
+    _clip_vision_request: ov.InferRequest | None
 
     @abstractmethod
     def _acquire_image_request_slot(self, label: str) -> None:
@@ -58,8 +60,8 @@ class ClipImageMixin(ABC):
         device_name: str,
         output_height: int,
         output_width: int,
-        mean_values: List[float],
-        std_values: List[float],
+        mean_values: list[float],
+        std_values: list[float],
     ) -> Any:
         raise NotImplementedError
 
@@ -72,11 +74,11 @@ class ClipImageMixin(ABC):
         raise NotImplementedError
 
     @abstractmethod
-    def _safe_set_result(self, future: Future, value: Any) -> None:
+    def _safe_set_result(self, future: Future[Any], value: Any) -> None:
         raise NotImplementedError
 
     @abstractmethod
-    def _safe_set_exception(self, future: Future, exc: Exception) -> None:
+    def _safe_set_exception(self, future: Future[Any], exc: Exception) -> None:
         raise NotImplementedError
 
     @abstractmethod
@@ -122,7 +124,7 @@ class ClipImageMixin(ABC):
             raise RuntimeError("CLIP image queue loop is not initialized.")
         return loop
 
-    def _require_clip_image_queue(self) -> asyncio.Queue[Optional[_ClipImageTask]]:
+    def _require_clip_image_queue(self) -> asyncio.Queue[_ClipImageTask | None]:
         queue = self._clip_image_queue
         if queue is None:
             raise RuntimeError("CLIP image queue is not initialized.")
@@ -169,7 +171,7 @@ class ClipImageMixin(ABC):
     async def _collect_clip_image_batch(
         self,
         first_task: _ClipImageTask,
-    ) -> tuple[List[_ClipImageTask], bool]:
+    ) -> tuple[list[_ClipImageTask], bool]:
         batch = [first_task]
         if self._clip_image_batch_size <= 1:
             return batch, False
@@ -184,7 +186,7 @@ class ClipImageMixin(ABC):
                 break
             try:
                 popped = await asyncio.wait_for(queue.get(), timeout=remaining)
-            except asyncio.TimeoutError:
+            except TimeoutError:
                 break
             if popped is None:
                 queue.task_done()
@@ -198,7 +200,7 @@ class ClipImageMixin(ABC):
             batch.append(popped)
         return batch, stop_after_batch
 
-    def _handle_clip_image_tasks(self, tasks: List[_ClipImageTask]) -> None:
+    def _handle_clip_image_tasks(self, tasks: list[_ClipImageTask]) -> None:
         if not tasks:
             return
         try:
@@ -210,7 +212,7 @@ class ClipImageMixin(ABC):
                 raise RuntimeError("CLIP vision model is not fully loaded.")
             payloads = [task.payload for task in tasks]
             results = self._infer_clip_image_tensor_batch(payloads)
-            for task, result in zip(tasks, results):
+            for task, result in zip(tasks, results, strict=True):
                 self._set_clip_task_result(task, result)
         except Exception as exc:
             LOG.error("Task clip_img failed: %s", exc, exc_info=True)
@@ -257,10 +259,7 @@ class ClipImageMixin(ABC):
         }
 
         if self._clip_remote_context is not None:
-            if isinstance(model_or_path, Path):
-                model = core.read_model(str(model_or_path))
-            else:
-                model = model_or_path
+            model = core.read_model(str(model_or_path)) if isinstance(model_or_path, Path) else model_or_path
             return core.compile_model(model, self._clip_remote_context, config)
 
         if isinstance(model_or_path, Path):
@@ -349,7 +348,7 @@ class ClipImageMixin(ABC):
             )
         return np.ascontiguousarray(normalized[0], dtype=np.float32)
 
-    def _infer_clip_image_tensor_batch(self, tensors: List[np.ndarray]) -> List[List[float]]:
+    def _infer_clip_image_tensor_batch(self, tensors: list[np.ndarray]) -> list[list[float]]:
         if not self._clip_vision_model or not self._clip_vision_request:
             raise RuntimeError("CLIP vision model is not loaded.")
         if not tensors:
@@ -387,7 +386,7 @@ class ClipImageMixin(ABC):
         lease.push(lambda: self._release_non_text_family_lease("vision"))
         return lease
 
-    def get_image_embedding(self, image: np.ndarray) -> List[float]:
+    def get_image_embedding(self, image: np.ndarray) -> list[float]:
         lease = self._acquire_clip_image_lease()
         try:
             self._ensure_clip_vision_loaded()
@@ -399,13 +398,16 @@ class ClipImageMixin(ABC):
             lease.release()
             raise
 
-    async def get_image_embedding_async(self, image: np.ndarray) -> List[float]:
+    async def get_image_embedding_async(self, image: np.ndarray) -> list[float]:
         lease = await self._acquire_clip_image_lease_async()
         try:
             await self._run_control(self._ensure_clip_vision_loaded)
             self._ensure_non_text_task_executors_ready()
+            executor = self._shared_cpu_executor
+            if executor is None:
+                raise RuntimeError("Shared CPU executor is not initialized.")
             payload = await self._run_in_executor(
-                self._shared_cpu_executor,
+                executor,
                 self._preprocess_clip_image_tensor,
                 image,
             )
