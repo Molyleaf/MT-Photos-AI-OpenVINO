@@ -1,7 +1,11 @@
+from __future__ import annotations
+
 import gc
+import os
 import threading
 from pathlib import Path
-from typing import List, Optional
+
+os.environ.setdefault("OPENVINO_TELEMETRY_OPTOUT", "1")
 
 import numpy as np
 import openvino as ov
@@ -22,11 +26,11 @@ _CLS_TOKEN_ID = int(_TOKENIZER.vocab["[CLS]"])
 _SEP_TOKEN_ID = int(_TOKENIZER.vocab["[SEP]"])
 
 
-def _tokenize_for_clip(texts: List[str], context_length: int = CONTEXT_LENGTH) -> np.ndarray:
+def _tokenize_for_clip(texts: list[str], context_length: int = CONTEXT_LENGTH) -> np.ndarray:
     if context_length < 2:
         raise ValueError("context_length must be >= 2")
 
-    token_rows: List[List[int]] = []
+    token_rows: list[list[int]] = []
     for text in texts:
         token_ids = _TOKENIZER.convert_tokens_to_ids(_TOKENIZER.tokenize(text))
         token_ids = token_ids[: context_length - 2]
@@ -47,8 +51,8 @@ class TextClipRuntime:
         self.ov_cache_dir = Path(OV_CACHE_DIR)
         self.ov_cache_dir.mkdir(parents=True, exist_ok=True)
         self.core = ov.Core()
-        self._compiled_model: Optional[ov.CompiledModel] = None
-        self._infer_request: Optional[ov.InferRequest] = None
+        self._compiled_model: ov.CompiledModel | None = None
+        self._infer_request: ov.InferRequest | None = None
         self._configure_openvino_cache()
 
     def _configure_openvino_cache(self) -> None:
@@ -81,7 +85,7 @@ class TextClipRuntime:
             self._infer_request = compiled_model.create_infer_request()
             LOG.info("Text-CLIP model loaded on %s.", TEXT_CLIP_DEVICE)
 
-    def get_text_embedding(self, text: str) -> List[float]:
+    def get_text_embedding(self, text: str) -> list[float]:
         with self._lock:
             self.load()
             if self._compiled_model is None or self._infer_request is None:

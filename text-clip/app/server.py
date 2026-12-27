@@ -1,9 +1,12 @@
+from __future__ import annotations
+
 import asyncio
 import logging
 import os
 import sys
 from contextlib import asynccontextmanager
-from typing import Optional
+
+os.environ.setdefault("OPENVINO_TELEMETRY_OPTOUT", "1")
 
 from fastapi import Depends, FastAPI, HTTPException, status
 from fastapi.responses import HTMLResponse
@@ -89,14 +92,14 @@ LOGGER = logging.getLogger(_LOG_NAMESPACE)
 API_AUTH_KEY_DEFAULT = "mt_photos_ai_extra"
 API_KEY_NAME = "api-key"
 api_key_header = APIKeyHeader(name=API_KEY_NAME, auto_error=False)
-runtime_instance: Optional[TextClipRuntime] = None
+runtime_instance: TextClipRuntime | None = None
 
 
 def _get_api_auth_key() -> str:
     return os.environ.get("API_AUTH_KEY", API_AUTH_KEY_DEFAULT)
 
 
-async def get_api_key(api_key_header: str = Depends(api_key_header)):
+async def get_api_key(api_key_header: str | None = Depends(api_key_header)) -> None:
     api_auth_key = _get_api_auth_key()
     if not api_auth_key or api_auth_key == "no-key":
         return
@@ -110,6 +113,7 @@ async def get_api_key(api_key_header: str = Depends(api_key_header)):
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    del app
     global runtime_instance
     _configure_application_logging()
     LOGGER.info("应用启动：初始化独立 Text-CLIP 服务，固定使用 CPU。")
@@ -124,7 +128,7 @@ async def lifespan(app: FastAPI):
 app = FastAPI(
     title="MT-Photos Text-CLIP 服务",
     description="一个独立部署的 Text-CLIP OpenVINO CPU 服务。",
-    version="2.2.0-textclip",
+    version="2.3.0-textclip",
     lifespan=lifespan,
 )
 

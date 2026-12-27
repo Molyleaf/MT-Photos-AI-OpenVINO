@@ -1,7 +1,6 @@
 # Text-CLIP loads the mainline QA-CLIP OpenVINO FP16 IR from models/qa-clip/openvino/*_fp16.
-numpy==2.3.5
-fastapi
-pydantic
-openvino
-uvicorn
-six
+fastapi>=0.168.0
+numpy>=2.4.0,<2.6.0
+openvino>=2026.5.0
+pydantic>=2.14.0
+uvicorn>=0.58.0
