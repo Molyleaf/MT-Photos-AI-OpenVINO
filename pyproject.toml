@@ -1,6 +1,6 @@
 [project]
 name = "mt-photos-ai-openvino"
-version = "2.0.0"
+version = "2.1.0"
 description = "MT-Photos AI unified pure-CPU resident high-concurrency service (EmbeddingGemma 2 + RapidOCR + InsightFace)"
 readme = "README.md"
 license = { file = "LICENSE" }

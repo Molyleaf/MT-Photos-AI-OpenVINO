@@ -1,8 +1,8 @@
 # syntax=docker/dockerfile:1.7
-# molyleaf/mt-photos-ai-openvino:2.0.0
+# molyleaf/mt-photos-ai-openvino:2.1.0
 # Single-container, pure-CPU, permanent-memory-resident high-concurrency AI service:
-#   - app/embeddinggemma: EmbeddingGemma 2 (INT8 MatMulNBits / AVX-512 VNNI), shared fusion/text backbone + vision encoder
-#   - app/rapidocr:       RapidOCR (>=3.10.1, OpenVINO CPU multi-instance pool)
+#   - app/embeddinggemma: EmbeddingGemma 2 (INT8 MatMulNBits / AVX-512 VNNI), 8K context, OpenAI /v1/embeddings + MT-Photos /clip/*
+#   - app/rapidocr:       RapidOCR (>=3.10.1, OpenVINO CPU multi-instance pool, models baked into image)
 #   - app/insightface:    InsightFace (>=2.2, antelopev2, ORT + OpenVINO EP CPU multi-worker pool)
 
 FROM python:3.14-slim-trixie AS builder
@@ -57,7 +57,7 @@ RUN --mount=type=cache,target=/root/.cache/uv,sharing=locked \
 FROM python:3.14-slim-trixie
 
 LABEL org.opencontainers.image.title="mt-photos-ai-openvino" \
-      org.opencontainers.image.version="2.0.0" \
+      org.opencontainers.image.version="2.1.0" \
       org.opencontainers.image.source="https://github.com/Molyleaf/MT-Photos-AI-OpenVINO"
 
 WORKDIR /srv
@@ -74,12 +74,17 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     VIRTUAL_ENV=/home/appuser/.venv \
     PATH=/home/appuser/.venv/bin:/home/appuser/.local/bin:$PATH \
     EMBEDDING_MAX_SOFT_TOKENS=280 \
-    EMBEDDING_NUM_STREAMS=2 \
+    EMBEDDING_NUM_STREAMS=auto \
+    EMBEDDING_NUM_THREADS=0 \
     TEXT_CLIP_PREFER_INT8=true \
+    TEXT_CLIP_CONTEXT_LENGTH=8192 \
     TEXT_BATCH_MAX_SIZE=16 \
+    TEXT_BATCH_MAX_TOKENS=8192 \
     TEXT_BATCH_WAIT_MS=2 \
-    OCR_NUM_WORKERS=2 \
-    FACE_NUM_WORKERS=2 \
+    OPENAI_EMBEDDING_MODEL_NAME=embeddinggemma-2 \
+    OPENAI_EMBEDDING_CONTEXT_LENGTH=8192 \
+    OCR_NUM_WORKERS=0 \
+    FACE_NUM_WORKERS=0 \
     MAX_CONCURRENT_REQUESTS=64 \
     PREWARM_MODELS=true \
     MODEL_PATH=/models \
@@ -110,6 +115,8 @@ COPY --from=builder --chown=appuser:appgroup /home/appuser/.venv /home/appuser/.
 RUN set -eux; \
     RAPIDOCR_MODEL_ROOT="$(python -c "import pathlib, rapidocr; print(pathlib.Path(rapidocr.__file__).resolve().parent / 'models')")"; \
     mkdir -p "${RAPIDOCR_MODEL_ROOT}"; \
+    python -c "from rapidocr import EngineType, RapidOCR; RapidOCR(params={'Det.engine_type': EngineType.OPENVINO, 'Cls.engine_type': EngineType.OPENVINO, 'Rec.engine_type': EngineType.OPENVINO})"; \
+    ls -lh "${RAPIDOCR_MODEL_ROOT}"; \
     chown -R appuser:appgroup "${RAPIDOCR_MODEL_ROOT}"
 
 COPY --chown=appuser:appgroup models/embeddinggemma-2/onnx/vision_encoder_quantized.onnx /models/embeddinggemma-2/onnx/vision_encoder_quantized.onnx

@@ -1,6 +1,6 @@
 services:
   mt-photos-ai-openvino:
-    image: molyleaf/mt-photos-ai-openvino:2.0.0
+    image: molyleaf/mt-photos-ai-openvino:2.1.0
     container_name: mt-photos-ai-openvino
     init: true
     security_opt:
@@ -8,15 +8,39 @@ services:
     ports:
       - "8060:8060"
     environment:
+      # 统一鉴权密钥（MT-Photos 请求头 api-key 与 OpenWebUI Authorization: Bearer 共用）
       API_AUTH_KEY: "mt_photos_ai_extra"
+      PORT: "8060"
+      LOG_LEVEL: "WARNING"
+      TZ: "Asia/Shanghai"
+
+      # ── EmbeddingGemma 2（双路 2×12C / 24C48T / 2 NUMA / AVX-512 VNNI 最优参数）──
+      # auto：OpenVINO 自动在每个 NUMA 节点本地复制只读权重并独立分配并发流（双路下各 NUMA 独立流 + 双缓冲 2× 槽位）
+      # EMBEDDING_NUM_THREADS=0：由 OpenVINO NUMA 调度器按物理核自动亲和绑核，避免 SMT 争抢 AVX-512 VNNI 单元，零跨 NUMA 损失
+      EMBEDDING_NUM_STREAMS: "auto"
+      EMBEDDING_NUM_THREADS: "0"
+      # 图像视觉 soft token 预算（280 为官方默认精度；若追求双倍照片索引吞吐可改为 140）
       EMBEDDING_MAX_SOFT_TOKENS: "280"
-      EMBEDDING_NUM_STREAMS: "2"
+      # 全文本端点统一开放至 EmbeddingGemma 2 官方最大 8,192 tokens 上下文
+      TEXT_CLIP_CONTEXT_LENGTH: "8192"
+      OPENAI_EMBEDDING_CONTEXT_LENGTH: "8192"
+      # OpenAI 兼容接口（供 OpenWebUI 使用；默认不强制拼接查询前缀，由 OpenWebUI 分别配置查询/内容前缀）
+      OPENAI_EMBEDDING_MODEL_NAME: "embeddinggemma-2"
+      OPENAI_EMBEDDING_PROMPT_PREFIX: ""
+      # Stream-Aware 动态微批（短查询按流公平分片吃满全核；>=96 tokens 文档自动 bs=1 零 Padding + LJF 并发）
       TEXT_BATCH_MAX_SIZE: "16"
+      TEXT_BATCH_MAX_TOKENS: "8192"
       TEXT_BATCH_WAIT_MS: "2"
-      OCR_NUM_WORKERS: "2"
-      FACE_NUM_WORKERS: "2"
+
+      # ── RapidOCR & InsightFace（双路 24 物理核对称配置：4×6=24 核，单 worker 6 线程 <= 单 NUMA 12 核，绝不跨 NUMA）──
+      # 若迁移到单路或其他核数宿主机，可将 *_NUM_WORKERS 与 *_INTRA_OP_THREADS 均设为 "0" 自动自适应
+      OCR_NUM_WORKERS: "4"
+      OCR_INTRA_OP_THREADS: "6"
+      FACE_NUM_WORKERS: "4"
+      FACE_INTRA_OP_THREADS: "6"
+
+      # ── 预处理与全局准入 ──
+      PREPROCESS_WORKERS: "12"
       MAX_CONCURRENT_REQUESTS: "64"
       PREWARM_MODELS: "true"
-      LOG_LEVEL: "WARNING"
-      PORT: "8060"
     restart: unless-stopped
