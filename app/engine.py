@@ -6,6 +6,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 
+import cv2
 import numpy as np
 
 from app.config import (
@@ -30,6 +31,12 @@ class ResidentAIEngine:
 
     def __init__(self, settings: EngineSettings | None = None) -> None:
         prepare_windows_openvino_runtime()
+        # Prevent OpenCV's internal thread pool from oversubscribing OpenVINO TBB workers
+        # when multiple image decode/resize tasks run concurrently on preprocess_executor.
+        try:
+            cv2.setNumThreads(1)
+        except Exception:
+            pass
         self.settings = settings or load_engine_settings()
         self.embedding = EmbeddingGemmaEngine(
             model_dir=self.settings.embedding_model_dir,
@@ -39,10 +46,15 @@ class ResidentAIEngine:
             text_context_length=self.settings.text_context_length,
             prefer_int8=self.settings.prefer_int8,
             num_streams=self.settings.embedding_num_streams,
+            num_threads=self.settings.embedding_num_threads,
             text_max_batch_size=self.settings.text_max_batch_size,
+            text_max_batch_tokens=self.settings.text_max_batch_tokens,
             text_batch_wait_seconds=self.settings.text_batch_wait_seconds,
         )
-        self.ocr = RapidOCREngine(num_workers=self.settings.ocr_num_workers)
+        self.ocr = RapidOCREngine(
+            num_workers=self.settings.ocr_num_workers,
+            intra_op_threads=self.settings.ocr_intra_op_threads,
+        )
         self.face = InsightFaceEngine(
             insightface_root=self.settings.insightface_root,
             insightface_model_root=self.settings.insightface_model_root,

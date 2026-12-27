@@ -106,8 +106,9 @@ def ocr_result_from_raw(raw_result: Any) -> OCRResult:
 class RapidOCREngine:
     """Multi-instance permanent-resident RapidOCR (OpenVINO CPU) parallel pool."""
 
-    def __init__(self, *, num_workers: int = 2) -> None:
+    def __init__(self, *, num_workers: int = 2, intra_op_threads: int = 0) -> None:
         self.num_workers = max(1, num_workers)
+        self.intra_op_threads = max(0, intra_op_threads)
         self._engines: list[Any] = []
         self._executor: ThreadPoolExecutor | None = None
         self._queue: asyncio.Queue[Any] | None = None
@@ -117,15 +118,22 @@ class RapidOCREngine:
     def load(self, *, prewarm: bool = True) -> dict[str, Any]:
         with self._init_lock:
             if self._engines:
-                return {"workers": len(self._engines), "status": "resident"}
+                return {
+                    "workers": len(self._engines),
+                    "intra_op_threads": self.intra_op_threads,
+                    "status": "resident",
+                }
             from rapidocr import EngineType, RapidOCR
 
             _configure_rapidocr_logger()
-            init_params = {
+            init_params: dict[str, Any] = {
                 "Det.engine_type": EngineType.OPENVINO,
                 "Cls.engine_type": EngineType.OPENVINO,
                 "Rec.engine_type": EngineType.OPENVINO,
+                "EngineConfig.openvino.performance_hint": "LATENCY",
             }
+            if self.intra_op_threads > 0:
+                init_params["EngineConfig.openvino.inference_num_threads"] = self.intra_op_threads
             engines: list[Any] = []
             for _ in range(self.num_workers):
                 engine = RapidOCR(params=init_params)
@@ -145,15 +153,24 @@ class RapidOCREngine:
                     3,
                     cv2.LINE_AA,
                 )
-                engines[0](warmup)
+                for engine in engines:
+                    engine(warmup)
 
             self._engines = engines
             self._executor = ThreadPoolExecutor(
                 max_workers=self.num_workers,
                 thread_name_prefix="ocr-pool",
             )
-            LOG.info("Resident RapidOCR ready: workers=%s backend=openvino(CPU)", self.num_workers)
-            return {"workers": self.num_workers, "status": "resident"}
+            LOG.info(
+                "Resident RapidOCR ready: workers=%s intra_threads=%s backend=openvino(CPU)",
+                self.num_workers,
+                self.intra_op_threads or "auto",
+            )
+            return {
+                "workers": self.num_workers,
+                "intra_op_threads": self.intra_op_threads,
+                "status": "resident",
+            }
 
     def _ensure_ready(self) -> tuple[asyncio.Queue[Any], ThreadPoolExecutor]:
         if not self._engines:

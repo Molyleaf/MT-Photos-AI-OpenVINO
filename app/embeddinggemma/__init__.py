@@ -10,6 +10,7 @@ from .preprocess import (
     load_special_tokens,
     preprocess_image,
     resolve_model_files,
+    truncate_token_ids,
 )
 from .rope_patch import (
     ROPE_POS_2D_NAME,
@@ -33,4 +34,5 @@ __all__ = [
     "patch_rotary_embedding_onnx_in_place",
     "preprocess_image",
     "resolve_model_files",
+    "truncate_token_ids",
 ]

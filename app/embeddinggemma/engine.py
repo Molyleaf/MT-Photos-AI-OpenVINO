@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import math
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
@@ -12,9 +13,17 @@ import numpy as np
 import openvino as ov
 from tokenizers import Tokenizer
 
-from app.config import EMBEDDING_DIMS, LOG_NAMESPACE, detect_cpu_avx512_vnni
+from app.config import (
+    DEFAULT_TEXT_CONTEXT_LENGTH,
+    DEFAULT_TEXT_MAX_BATCH_TOKENS,
+    EMBEDDING_DIMS,
+    LOG_NAMESPACE,
+    detect_cpu_avx512_vnni,
+    detect_effective_cpu_count,
+)
 
 from .preprocess import (
+    DEFAULT_EOS_TOKEN_ID,
     EmbeddingGemma2SpecialTokens,
     build_image_prompt_ids,
     format_query_text,
@@ -22,16 +31,58 @@ from .preprocess import (
     load_special_tokens,
     preprocess_image,
     resolve_model_files,
+    truncate_token_ids,
 )
 from .rope_patch import ensure_rope_position_ids_patched
 
 LOG = logging.getLogger(f"{LOG_NAMESPACE}.embeddinggemma")
 _EMPTY_FEATURES = np.zeros((0, 512), dtype=np.float32)
+# Sequences at or above this token length saturate CPU L2 cache and run faster at bs=1
+# across all parallel streams with zero padding overhead (verified via CPU profiling).
+_MULTI_STREAM_DIRECT_SEQ_LEN = 96
+
+
+def _build_openvino_cpu_config(
+    core: ov.Core,
+    *,
+    num_streams: int,
+    num_threads: int,
+) -> dict[str, Any]:
+    """
+    Build an accuracy-verified OpenVINO CPU config.
+    NOTE: Do NOT enable CPU_DENORMALS_OPTIMIZATION (FTZ/DAZ corrupts multimodal image fusion
+    under OpenVINO 2026.5 LATENCY mode: cosine drops from 0.99999 to 0.7567).
+    Leaving NUM_STREAMS=AUTO without forcing hyper-threading lets OpenVINO's NUMA-aware
+    scheduler replicate read-only weights per NUMA node and pin each stream within one node.
+    """
+    supported: set[str] = set()
+    try:
+        supported = set(core.get_property("CPU", "SUPPORTED_PROPERTIES"))
+    except Exception:
+        pass
+
+    def _put(cfg: dict[str, Any], key: str, value: Any) -> None:
+        if not supported or key in supported:
+            cfg[key] = value
+
+    ov_cfg: dict[str, Any] = {}
+    if num_streams == 1:
+        _put(ov_cfg, "PERFORMANCE_HINT", "LATENCY")
+        effective_threads = num_threads if num_threads > 0 else detect_effective_cpu_count()
+        _put(ov_cfg, "INFERENCE_NUM_THREADS", str(effective_threads))
+    else:
+        _put(ov_cfg, "PERFORMANCE_HINT", "THROUGHPUT")
+        _put(ov_cfg, "NUM_STREAMS", str(num_streams) if num_streams > 0 else "AUTO")
+        if num_threads > 0:
+            _put(ov_cfg, "INFERENCE_NUM_THREADS", str(num_threads))
+
+    _put(ov_cfg, "EXECUTION_MODE_HINT", "PERFORMANCE")
+    return ov_cfg
 
 
 class AsyncOVInferPool:
     """
-    Non-blocking multi-stream OpenVINO InferRequest pool backed by native
+    Non-blocking multi-stream double-buffered OpenVINO InferRequest pool backed by native
     start_async() + C++ completion callbacks (zero polling, zero event-loop stall).
     """
 
@@ -41,6 +92,7 @@ class AsyncOVInferPool:
         *,
         name: str,
         num_requests: int | None = None,
+        pipeline_depth_multiplier: int = 2,
     ) -> None:
         self.name = name
         self.compiled_model = compiled_model
@@ -51,7 +103,10 @@ class AsyncOVInferPool:
             )
         except Exception:
             pass
-        self.num_requests = max(1, int(num_requests) if num_requests else optimal_nireq)
+        self.num_streams = optimal_nireq
+        mult = max(1, int(pipeline_depth_multiplier))
+        default_nreq = optimal_nireq * mult if optimal_nireq > 1 else optimal_nireq
+        self.num_requests = max(1, int(num_requests) if num_requests else default_nreq)
         self._input_index_by_name: dict[str, int] = {
             port.get_any_name(): idx for idx, port in enumerate(compiled_model.inputs)
         }
@@ -67,6 +122,13 @@ class AsyncOVInferPool:
         self._queue: asyncio.Queue[ov.InferRequest] | None = None
         self._bound_loop: asyncio.AbstractEventLoop | None = None
         self._sync_lock = threading.Lock()
+
+    def has_idle_stream(self) -> bool:
+        """Return True when fewer requests are in-flight than available execution streams."""
+        if self._queue is None:
+            return True
+        inflight = self.num_requests - self._queue.qsize()
+        return inflight < self.num_streams
 
     def bind_loop(self, loop: asyncio.AbstractEventLoop) -> None:
         if self._queue is not None and self._bound_loop is loop:
@@ -166,7 +228,8 @@ class _ContinuousTextBatcher:
     """
     vLLM-style continuous micro-batching scheduler for text embeddings.
     Fires immediately when idle; groups concurrent bursts up to `max_batch_size`
-    within `batch_wait_seconds` and dispatches across all shared OpenVINO streams.
+    and `max_batch_tokens` within `batch_wait_seconds`, dispatching across all
+    shared OpenVINO streams while preventing full-attention memory spikes on long inputs.
     """
 
     def __init__(
@@ -175,13 +238,19 @@ class _ContinuousTextBatcher:
         tokenizer: Tokenizer,
         *,
         prompt_prefix: str,
+        text_context_length: int = DEFAULT_TEXT_CONTEXT_LENGTH,
+        eos_token_id: int = DEFAULT_EOS_TOKEN_ID,
         max_batch_size: int = 16,
+        max_batch_tokens: int = DEFAULT_TEXT_MAX_BATCH_TOKENS,
         batch_wait_seconds: float = 0.002,
     ) -> None:
         self._model_pool = model_pool
         self._tokenizer = tokenizer
         self._prompt_prefix = prompt_prefix
+        self._text_context_length = max(1, text_context_length)
+        self._eos_token_id = eos_token_id
         self._max_batch_size = max(1, max_batch_size)
+        self._max_batch_tokens = max(512, max_batch_tokens)
         self._batch_wait_seconds = max(0.0, batch_wait_seconds)
         self._queue: asyncio.Queue[_TextBatchItem | None] = asyncio.Queue()
         self._worker_task: asyncio.Task[None] | None = None
@@ -206,30 +275,69 @@ class _ContinuousTextBatcher:
             await asyncio.gather(*list(self._inflight), return_exceptions=True)
         self._worker_task = None
 
-    async def encode(self, text: str) -> list[float]:
+    async def encode_ids(self, ids: list[int]) -> list[float]:
         if self._stopped:
             raise RuntimeError("EmbeddingGemma 2 text scheduler has been stopped.")
+        if not ids:
+            raise ValueError("Token ID sequence must not be empty.")
         if self._worker_task is None or self._worker_task.done():
             self.start()
-        encoded = self._tokenizer.encode(format_query_text(text, self._prompt_prefix))
         loop = asyncio.get_running_loop()
         future: asyncio.Future[list[float]] = loop.create_future()
         await self._queue.put(
             _TextBatchItem(
-                ids=list(encoded.ids),
-                attention_mask=list(encoded.attention_mask),
+                ids=ids,
+                attention_mask=[1] * len(ids),
                 future=future,
             )
         )
         return await future
 
+    async def encode(self, text: str) -> list[float]:
+        encoded = self._tokenizer.encode(format_query_text(text, self._prompt_prefix))
+        ids = truncate_token_ids(
+            list(encoded.ids),
+            max_length=self._text_context_length,
+            eos_token_id=self._eos_token_id,
+        )
+        return await self.encode_ids(ids)
+
     async def _scheduler_loop(self) -> None:
+        num_streams = max(1, int(getattr(self._model_pool, "num_streams", 1)))
+        has_idle_fn = getattr(self._model_pool, "has_idle_stream", None)
+        short_batch_cap = min(self._max_batch_size, 4 if num_streams >= 4 else self._max_batch_size)
+        pending: _TextBatchItem | None = None
+
         while True:
-            first = await self._queue.get()
+            if pending is not None:
+                first = pending
+                pending = None
+            else:
+                first = await self._queue.get()
             if first is None:
                 break
+
+            first_len = len(first.ids)
+            # On multi-stream CPU engines, medium/long sequences run fastest at bs=1 across all
+            # streams (higher L2 cache locality, zero padding waste, better work-stealing).
+            if num_streams >= 2 and first_len >= _MULTI_STREAM_DIRECT_SEQ_LEN:
+                self._dispatch([first])
+                continue
+
             batch = [first]
-            while len(batch) < self._max_batch_size:
+            batch_max_len = first_len
+            budget_full = batch_max_len >= self._max_batch_tokens
+
+            # Compute stream-fair batch target so concurrent bursts saturate ALL streams
+            # instead of piling into a single large batch on 1 stream.
+            queued = self._queue.qsize()
+            if num_streams >= 2:
+                fair_cap = max(1, math.ceil((1 + queued) / num_streams))
+                target_max_batch = min(short_batch_cap, fair_cap)
+            else:
+                target_max_batch = self._max_batch_size
+
+            while not budget_full and len(batch) < target_max_batch:
                 try:
                     nxt = self._queue.get_nowait()
                 except asyncio.QueueEmpty:
@@ -237,11 +345,30 @@ class _ContinuousTextBatcher:
                 if nxt is None:
                     self._dispatch(batch)
                     return
-                batch.append(nxt)
+                if num_streams >= 2 and len(nxt.ids) >= _MULTI_STREAM_DIRECT_SEQ_LEN:
+                    pending = nxt
+                    budget_full = True
+                    break
+                candidate_max_len = max(batch_max_len, len(nxt.ids))
+                if (len(batch) + 1) * candidate_max_len <= self._max_batch_tokens:
+                    batch.append(nxt)
+                    batch_max_len = candidate_max_len
+                else:
+                    pending = nxt
+                    budget_full = True
+                    break
 
-            if len(batch) < self._max_batch_size and self._batch_wait_seconds > 0.0:
+            # Only pause to coalesce micro-batches when streams are already busy (zero-wait when idle).
+            streams_idle = callable(has_idle_fn) and bool(has_idle_fn())
+            wait_batch_cap = short_batch_cap if num_streams >= 2 else self._max_batch_size
+            if (
+                not budget_full
+                and not streams_idle
+                and len(batch) < wait_batch_cap
+                and self._batch_wait_seconds > 0.0
+            ):
                 deadline = asyncio.get_running_loop().time() + self._batch_wait_seconds
-                while len(batch) < self._max_batch_size:
+                while not budget_full and len(batch) < wait_batch_cap:
                     remaining = deadline - asyncio.get_running_loop().time()
                     if remaining <= 0.0:
                         break
@@ -252,7 +379,18 @@ class _ContinuousTextBatcher:
                     if nxt is None:
                         self._dispatch(batch)
                         return
-                    batch.append(nxt)
+                    if num_streams >= 2 and len(nxt.ids) >= _MULTI_STREAM_DIRECT_SEQ_LEN:
+                        pending = nxt
+                        budget_full = True
+                        break
+                    candidate_max_len = max(batch_max_len, len(nxt.ids))
+                    if (len(batch) + 1) * candidate_max_len <= self._max_batch_tokens:
+                        batch.append(nxt)
+                        batch_max_len = candidate_max_len
+                    else:
+                        pending = nxt
+                        budget_full = True
+                        break
 
             self._dispatch(batch)
 
@@ -309,20 +447,24 @@ class EmbeddingGemmaEngine:
         ov_cache_dir: Path,
         max_soft_tokens: int = 280,
         text_prompt_prefix: str = "task: search result | query: ",
-        text_context_length: int = 512,
+        text_context_length: int = DEFAULT_TEXT_CONTEXT_LENGTH,
         prefer_int8: bool = True,
-        num_streams: int = 2,
+        num_streams: int = 0,
+        num_threads: int = 0,
         text_max_batch_size: int = 16,
+        text_max_batch_tokens: int = DEFAULT_TEXT_MAX_BATCH_TOKENS,
         text_batch_wait_seconds: float = 0.002,
     ) -> None:
         self._model_dir = model_dir
         self._ov_cache_dir = ov_cache_dir
         self._max_soft_tokens = max_soft_tokens
         self._text_prompt_prefix = text_prompt_prefix
-        self._text_context_length = text_context_length
+        self._text_context_length = max(1, text_context_length)
         self._prefer_int8 = prefer_int8
         self._num_streams = max(0, num_streams)
+        self._num_threads = max(0, num_threads)
         self._text_max_batch_size = max(1, text_max_batch_size)
+        self._text_max_batch_tokens = max(512, text_max_batch_tokens)
         self._text_batch_wait_seconds = max(0.0, text_batch_wait_seconds)
 
         self.has_avx512_vnni = detect_cpu_avx512_vnni()
@@ -361,9 +503,11 @@ class EmbeddingGemmaEngine:
         core = ov.Core()
         self.core = core
 
-        ov_cfg: dict[str, Any] = {"PERFORMANCE_HINT": "THROUGHPUT"}
-        if self._num_streams > 0:
-            ov_cfg["NUM_STREAMS"] = str(self._num_streams)
+        ov_cfg = _build_openvino_cpu_config(
+            core,
+            num_streams=self._num_streams,
+            num_threads=self._num_threads,
+        )
 
         vision_compiled = core.compile_model(str(vision_path), "CPU", ov_cfg)
         fusion_compiled = core.compile_model(str(patched_model_path), "CPU", ov_cfg)
@@ -407,13 +551,24 @@ class EmbeddingGemmaEngine:
                 fallback_output_index=1,
             )
 
+        actual_threads = self._num_threads
+        try:
+            actual_threads = int(fusion_compiled.get_property("INFERENCE_NUM_THREADS"))
+        except Exception:
+            pass
+
         self.summary = {
             "mode": mode,
             "avx512_vnni": self.has_avx512_vnni,
+            "cpu_threads": actual_threads,
+            "vision_streams": self._vision_pool.num_streams,
             "vision_nireq": self._vision_pool.num_requests,
+            "fusion_text_streams": self._fusion_pool.num_streams,
             "fusion_text_nireq": self._fusion_pool.num_requests,
             "max_soft_tokens": self._max_soft_tokens,
+            "text_context_length": self._text_context_length,
             "text_max_batch_size": self._text_max_batch_size,
+            "text_max_batch_tokens": self._text_max_batch_tokens,
         }
         LOG.info("Resident EmbeddingGemma 2 ready: %s", self.summary)
         return dict(self.summary)
@@ -426,7 +581,10 @@ class EmbeddingGemmaEngine:
             self._fusion_pool,
             self._tokenizer,
             prompt_prefix=self._text_prompt_prefix,
+            text_context_length=self._text_context_length,
+            eos_token_id=self._special_tokens.eos_token_id,
             max_batch_size=self._text_max_batch_size,
+            max_batch_tokens=self._text_max_batch_tokens,
             batch_wait_seconds=self._text_batch_wait_seconds,
         )
         self._text_batcher.start()

@@ -225,7 +225,12 @@ class InsightFaceEngine:
         provider_options: dict[str, str] = {"cache_dir": str(self._ov_cache_dir)}
         if is_plugin_ep and ep_devices:
             provider_options["load_config"] = json.dumps(
-                {"CPU": {"INFERENCE_NUM_THREADS": str(self.intra_op_threads)}}
+                {
+                    "CPU": {
+                        "INFERENCE_NUM_THREADS": str(self.intra_op_threads),
+                        "PERFORMANCE_HINT": "LATENCY",
+                    }
+                }
             )
             sess_options.add_provider_for_devices(ep_devices, provider_options)
             init_kwargs: dict[str, Any] = {
@@ -271,10 +276,12 @@ class InsightFaceEngine:
                 for _ in range(self.num_workers)
             ]
             if prewarm:
-                workers[0].det_model.detect(np.zeros((320, 320, 3), dtype=np.uint8), max_num=0, metric="default")
-                rec_model = workers[0].models["recognition"]
-                rec_size = int(rec_model.input_size[0])
-                rec_model.get_feat([np.zeros((rec_size, rec_size, 3), dtype=np.uint8)])
+                dummy_det = np.zeros((320, 320, 3), dtype=np.uint8)
+                for worker in workers:
+                    worker.det_model.detect(dummy_det, max_num=0, metric="default")
+                    rec_model = worker.models["recognition"]
+                    rec_size = int(rec_model.input_size[0])
+                    rec_model.get_feat([np.zeros((rec_size, rec_size, 3), dtype=np.uint8)])
 
             self._workers = workers
             self._executor = ThreadPoolExecutor(

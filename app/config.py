@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import importlib
 import logging
+import math
 import os
 import sys
 from dataclasses import dataclass
@@ -24,7 +25,10 @@ INSIGHTFACE_MODEL_NAME = "antelopev2"
 EMBEDDING_DIMS = 768
 DEFAULT_MAX_SOFT_TOKENS = 280
 DEFAULT_TEXT_PROMPT_PREFIX = "task: search result | query: "
-DEFAULT_TEXT_CONTEXT_LENGTH = 512
+EMBEDDING_NATIVE_MAX_CONTEXT_LENGTH = 8192
+EMBEDDING_ARCH_MAX_CONTEXT_LENGTH = 262144
+DEFAULT_TEXT_CONTEXT_LENGTH = EMBEDDING_NATIVE_MAX_CONTEXT_LENGTH
+DEFAULT_TEXT_MAX_BATCH_TOKENS = 8192
 
 _KNOWN_LOGGER_NAMES = (
     LOG_NAMESPACE,
@@ -73,6 +77,93 @@ def as_float(value: Any, default: float) -> float:
         return float(value)
     except (TypeError, ValueError):
         return default
+
+
+def as_context_length(value: Any, default: int) -> int:
+    """Parse context length env value; supports integers as well as 'max'/'auto'."""
+    if value is None:
+        return default
+    raw = str(value).strip().lower()
+    if not raw or raw in {"auto", "default"}:
+        return default
+    if raw == "max":
+        return EMBEDDING_NATIVE_MAX_CONTEXT_LENGTH
+    return max(32, as_int(raw, default))
+
+
+def as_streams_setting(value: Any, default: int = 0) -> int:
+    """Parse stream count setting; 'auto' or <=0 means OpenVINO AUTO all-core streams."""
+    if value is None:
+        return default
+    raw = str(value).strip().lower()
+    if not raw or raw == "auto":
+        return 0
+    return max(0, as_int(raw, default))
+
+
+def detect_numa_node_count() -> int:
+    """Detect online NUMA node count on Linux (returns 1 on Windows or single-socket hosts)."""
+    if not sys.platform.startswith("linux"):
+        return 1
+    online_path = Path("/sys/devices/system/node/online")
+    if not online_path.is_file():
+        return 1
+    try:
+        raw = online_path.read_text(encoding="utf-8", errors="ignore").strip()
+        if not raw:
+            return 1
+        nodes = 0
+        for part in raw.split(","):
+            part = part.strip()
+            if "-" in part:
+                lo_s, hi_s = part.split("-", 1)
+                nodes += max(0, int(hi_s) - int(lo_s) + 1)
+            elif part:
+                nodes += 1
+        return max(1, nodes)
+    except (OSError, ValueError):
+        return 1
+
+
+def detect_effective_cpu_count() -> int:
+    """
+    Detect usable CPU threads, honoring Linux sched_getaffinity and Docker cgroup v1/v2 quotas.
+    """
+    detected = max(1, os.cpu_count() or 4)
+    if sys.platform.startswith("linux"):
+        try:
+            affinity = os.sched_getaffinity(0)
+            if affinity:
+                detected = min(detected, len(affinity))
+        except (AttributeError, OSError):
+            pass
+
+        # cgroup v2: /sys/fs/cgroup/cpu.max -> "<quota> <period>" or "max <period>"
+        cgroup_v2 = Path("/sys/fs/cgroup/cpu.max")
+        if cgroup_v2.is_file():
+            try:
+                parts = cgroup_v2.read_text(encoding="utf-8", errors="ignore").strip().split()
+                if len(parts) >= 2 and parts[0] != "max":
+                    quota = int(parts[0])
+                    period = int(parts[1])
+                    if quota > 0 and period > 0:
+                        detected = min(detected, max(1, math.ceil(quota / period)))
+            except (OSError, ValueError):
+                pass
+        else:
+            # cgroup v1 fallback
+            quota_path = Path("/sys/fs/cgroup/cpu/cpu.cfs_quota_us")
+            period_path = Path("/sys/fs/cgroup/cpu/cpu.cfs_period_us")
+            if quota_path.is_file() and period_path.is_file():
+                try:
+                    quota = int(quota_path.read_text(encoding="utf-8", errors="ignore").strip())
+                    period = int(period_path.read_text(encoding="utf-8", errors="ignore").strip())
+                    if quota > 0 and period > 0:
+                        detected = min(detected, max(1, math.ceil(quota / period)))
+                except (OSError, ValueError):
+                    pass
+
+    return max(1, detected)
 
 
 def detect_cpu_avx512_vnni() -> bool:
@@ -165,6 +256,9 @@ class EngineSettings:
     preprocess_workers: int
     max_concurrent_requests: int
     prewarm_models: bool
+    text_max_batch_tokens: int = DEFAULT_TEXT_MAX_BATCH_TOKENS
+    embedding_num_threads: int = 0
+    ocr_intra_op_threads: int = 0
 
 
 def resolve_log_level() -> tuple[str, int]:
@@ -187,7 +281,10 @@ def load_server_settings() -> ServerSettings:
 
 
 def load_engine_settings() -> EngineSettings:
-    cpu_count = max(1, os.cpu_count() or 4)
+    host_cpu_count = max(1, os.cpu_count() or 4)
+    cpu_count = detect_effective_cpu_count()
+    numa_nodes = detect_numa_node_count()
+    per_numa_cpus = max(1, cpu_count // numa_nodes)
     model_base_path = Path(
         os.environ.get("MODEL_PATH", str(PROJECT_ROOT / "models"))
     ).expanduser().resolve()
@@ -207,11 +304,31 @@ def load_engine_settings() -> EngineSettings:
     )
     ov_cache_dir.mkdir(parents=True, exist_ok=True)
 
-    default_parallel = 2 if cpu_count >= 4 else 1
-    ocr_workers = max(1, as_int(os.environ.get("OCR_NUM_WORKERS"), default_parallel))
-    face_workers = max(1, as_int(os.environ.get("FACE_NUM_WORKERS"), default_parallel))
-    default_face_threads = max(2, min(8, cpu_count // max(1, face_workers)))
-    face_threads = max(1, as_int(os.environ.get("FACE_INTRA_OP_THREADS"), default_face_threads))
+    # Adaptive worker scaling to saturate multi-core CPUs while keeping each worker
+    # within a single NUMA node to avoid cross-socket UPI memory traffic.
+    default_ocr_workers = max(2, min(8, cpu_count // 4)) if cpu_count >= 4 else 1
+    ocr_raw = as_streams_setting(os.environ.get("OCR_NUM_WORKERS"), 0)
+    ocr_workers = ocr_raw if ocr_raw > 0 else default_ocr_workers
+    default_ocr_threads = max(2, min(per_numa_cpus, cpu_count // max(1, ocr_workers)))
+    ocr_threads_raw = as_int(os.environ.get("OCR_INTRA_OP_THREADS"), 0)
+    ocr_threads = ocr_threads_raw if ocr_threads_raw > 0 else default_ocr_threads
+
+    default_face_workers = max(2, min(6, cpu_count // 4)) if cpu_count >= 4 else 1
+    face_raw = as_streams_setting(os.environ.get("FACE_NUM_WORKERS"), 0)
+    face_workers = face_raw if face_raw > 0 else default_face_workers
+    default_face_threads = max(2, min(per_numa_cpus, cpu_count // max(1, face_workers)))
+    face_threads_raw = as_int(os.environ.get("FACE_INTRA_OP_THREADS"), 0)
+    face_threads = face_threads_raw if face_threads_raw > 0 else default_face_threads
+
+    # 0 = let OpenVINO AUTO topology/NUMA planner pick optimal physical core threads;
+    # honor cgroup container quota if capped below host cores.
+    emb_threads_raw = as_int(os.environ.get("EMBEDDING_NUM_THREADS"), 0)
+    if emb_threads_raw > 0:
+        emb_threads = emb_threads_raw
+    elif cpu_count < host_cpu_count:
+        emb_threads = cpu_count
+    else:
+        emb_threads = 0
 
     return EngineSettings(
         model_base_path=model_base_path,
@@ -224,15 +341,12 @@ def load_engine_settings() -> EngineSettings:
             as_int(os.environ.get("EMBEDDING_MAX_SOFT_TOKENS"), DEFAULT_MAX_SOFT_TOKENS),
         ),
         text_prompt_prefix=os.environ.get("TEXT_CLIP_PROMPT_PREFIX", DEFAULT_TEXT_PROMPT_PREFIX),
-        text_context_length=max(
-            32,
-            as_int(os.environ.get("TEXT_CLIP_CONTEXT_LENGTH"), DEFAULT_TEXT_CONTEXT_LENGTH),
+        text_context_length=as_context_length(
+            os.environ.get("TEXT_CLIP_CONTEXT_LENGTH"),
+            DEFAULT_TEXT_CONTEXT_LENGTH,
         ),
         prefer_int8=as_bool(os.environ.get("TEXT_CLIP_PREFER_INT8"), True),
-        embedding_num_streams=max(
-            0,
-            as_int(os.environ.get("EMBEDDING_NUM_STREAMS"), default_parallel),
-        ),
+        embedding_num_streams=as_streams_setting(os.environ.get("EMBEDDING_NUM_STREAMS"), 0),
         text_max_batch_size=max(1, as_int(os.environ.get("TEXT_BATCH_MAX_SIZE"), 16)),
         text_batch_wait_seconds=max(
             0.0,
@@ -244,6 +358,12 @@ def load_engine_settings() -> EngineSettings:
         preprocess_workers=max(2, min(16, as_int(os.environ.get("PREPROCESS_WORKERS"), cpu_count))),
         max_concurrent_requests=max(8, as_int(os.environ.get("MAX_CONCURRENT_REQUESTS"), 64)),
         prewarm_models=as_bool(os.environ.get("PREWARM_MODELS"), True),
+        text_max_batch_tokens=max(
+            512,
+            as_int(os.environ.get("TEXT_BATCH_MAX_TOKENS"), DEFAULT_TEXT_MAX_BATCH_TOKENS),
+        ),
+        embedding_num_threads=emb_threads,
+        ocr_intra_op_threads=ocr_threads,
     )
 
 

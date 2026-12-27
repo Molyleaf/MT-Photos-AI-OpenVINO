@@ -215,6 +215,22 @@ def format_query_text(text: str, prefix: str) -> str:
     return f"{prefix}{raw}"
 
 
+def truncate_token_ids(
+    ids: list[int],
+    *,
+    max_length: int,
+    eos_token_id: int = DEFAULT_EOS_TOKEN_ID,
+) -> list[int]:
+    """Truncate a token sequence to `max_length`, preserving a trailing EOS token when present."""
+    if max_length < 1:
+        raise ValueError(f"max_length must be >= 1, got {max_length}")
+    if len(ids) <= max_length:
+        return list(ids)
+    if max_length >= 2 and ids[-1] == eos_token_id:
+        return [*ids[: max_length - 1], eos_token_id]
+    return list(ids[:max_length])
+
+
 def l2_normalize_embedding(vector: np.ndarray, expected_dim: int = EMBEDDING_DIMS) -> list[float]:
     arr = np.asarray(vector, dtype=np.float32).reshape(-1)
     if arr.shape[0] != expected_dim:
