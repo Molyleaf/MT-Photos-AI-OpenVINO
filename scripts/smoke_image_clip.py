@@ -1,12 +1,15 @@
+from __future__ import annotations
+
 import argparse
 import asyncio
 import gc
 import json
 import os
 import sys
+from collections.abc import Sequence
 from itertools import combinations
 from pathlib import Path
-from typing import List, Sequence, Tuple
+from typing import Any
 
 import cv2
 import numpy as np
@@ -127,7 +130,7 @@ def _build_synthetic_base(height: int = 480, width: int = 640) -> np.ndarray:
     return np.ascontiguousarray(image)
 
 
-def _build_synthetic_samples() -> List[Tuple[str, np.ndarray]]:
+def _build_synthetic_samples() -> list[tuple[str, np.ndarray]]:
     base = _build_synthetic_base()
     flipped = np.ascontiguousarray(cv2.flip(base, 1))
     rotated = np.ascontiguousarray(cv2.rotate(base, cv2.ROTATE_90_CLOCKWISE))
@@ -142,7 +145,7 @@ def _build_synthetic_samples() -> List[Tuple[str, np.ndarray]]:
     ]
 
 
-def _resolve_samples(image_args: Sequence[str]) -> Tuple[List[str], List[np.ndarray], bool]:
+def _resolve_samples(image_args: Sequence[str]) -> tuple[list[str], list[np.ndarray], bool]:
     if image_args:
         sample_paths = [Path(item).expanduser().resolve() for item in image_args]
         sample_names = [path.name for path in sample_paths]
@@ -205,8 +208,8 @@ def _assert_close(
 def _assert_generated_samples_diverge(
     sample_names: Sequence[str],
     embeddings: Sequence[np.ndarray],
-) -> List[dict[str, float | str]]:
-    comparisons: List[dict[str, float | str]] = []
+) -> list[dict[str, float | str]]:
+    comparisons: list[dict[str, float | str]] = []
     distinct_pairs = 0
     for left_index, right_index in combinations(range(len(embeddings)), 2):
         metrics = _embedding_metrics(embeddings[left_index], embeddings[right_index])
@@ -226,15 +229,15 @@ def _assert_generated_samples_diverge(
     return comparisons
 
 
-async def _embed_many_sequential(runtime: "ImageClipRuntime", images: Sequence[np.ndarray]) -> List[np.ndarray]:
-    embeddings: List[np.ndarray] = []
+async def _embed_many_sequential(runtime: Any, images: Sequence[np.ndarray]) -> list[np.ndarray]:
+    embeddings: list[np.ndarray] = []
     for index, image in enumerate(images):
         result = await runtime.get_image_embedding_async(image.copy())
         embeddings.append(_as_embedding(result, f"sequential[{index}]"))
     return embeddings
 
 
-async def _embed_many_concurrent(runtime: "ImageClipRuntime", images: Sequence[np.ndarray]) -> List[np.ndarray]:
+async def _embed_many_concurrent(runtime: Any, images: Sequence[np.ndarray]) -> list[np.ndarray]:
     coroutines = [runtime.get_image_embedding_async(image.copy()) for image in images]
     results = await asyncio.gather(*coroutines)
     return [
@@ -308,10 +311,11 @@ def main() -> int:
                 sample_names,
                 sequential_embeddings,
                 concurrent_embeddings,
+                strict=True,
             )
         ]
 
-        distinct_sample_checks: List[dict[str, float | str]] = []
+        distinct_sample_checks: list[dict[str, float | str]] = []
         if using_synthetic_samples and len(sequential_embeddings) >= 2:
             distinct_sample_checks = _assert_generated_samples_diverge(
                 sample_names,

@@ -1,11 +1,14 @@
+from __future__ import annotations
+
 import asyncio
 import os
 import threading
 import time
+from collections.abc import Callable
 from concurrent.futures import Future
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Callable, List, Optional
+from typing import Any
 
 import numpy as np
 
@@ -42,9 +45,9 @@ def _is_lock_contention_error(exc: OSError) -> bool:
 class _InterProcessFileLock:
     def __init__(self, path: Path) -> None:
         self.path = path
-        self._handle: Optional[Any] = None
+        self._handle: Any | None = None
 
-    def acquire(self, timeout: Optional[float], blocking: bool = True) -> bool:
+    def acquire(self, timeout: float | None, blocking: bool = True) -> bool:
         if self._handle is not None:
             return True
 
@@ -116,7 +119,7 @@ class _AdmissionController:
         with self._condition:
             return self._capacity
 
-    def acquire(self, timeout: Optional[float]) -> bool:
+    def acquire(self, timeout: float | None) -> bool:
         deadline = None if timeout is None else time.monotonic() + max(0.0, float(timeout))
         with self._condition:
             while self._active >= self._capacity:
@@ -130,7 +133,7 @@ class _AdmissionController:
             self._active += 1
             return True
 
-    async def acquire_async(self, timeout: Optional[float]) -> bool:
+    async def acquire_async(self, timeout: float | None) -> bool:
         return await asyncio.to_thread(self.acquire, timeout)
 
     def release(self) -> None:
@@ -144,7 +147,7 @@ class _AdmissionController:
 @dataclass(slots=True)
 class _ManagedLease:
     label: str
-    _callbacks: List[Callable[[], None]] = field(default_factory=list)
+    _callbacks: list[Callable[[], None]] = field(default_factory=list)
     _lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
     _released: bool = False
 
@@ -155,11 +158,11 @@ class _ManagedLease:
                 return
             self._callbacks.append(callback)
 
-    def bind_future(self, future: Future) -> None:
+    def bind_future(self, future: Future[Any]) -> None:
         future.add_done_callback(lambda _future: self.release())
 
     def release(self) -> None:
-        callbacks: List[Callable[[], None]]
+        callbacks: list[Callable[[], None]]
         with self._lock:
             if self._released:
                 return
@@ -176,8 +179,8 @@ class _ManagedLease:
 @dataclass(slots=True)
 class _ClipImageTask:
     payload: Any
-    future: Future
+    future: Future[Any]
     created_at: float
-    started_at: Optional[float] = None
+    started_at: float | None = None
     started_event: threading.Event = field(default_factory=threading.Event)
     cancel_requested: threading.Event = field(default_factory=threading.Event)

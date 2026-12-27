@@ -1,3 +1,5 @@
+from __future__ import annotations
+
 import asyncio
 import gc
 import os
@@ -5,7 +7,7 @@ import threading
 import time
 from concurrent.futures import Future, ThreadPoolExecutor
 from pathlib import Path
-from typing import Any, List, Optional
+from typing import Any
 
 import cv2
 import numpy as np
@@ -87,13 +89,13 @@ class ImageClipRuntime:
         self._load_lock = threading.RLock()
         self._stopping = False
         self._loaded = False
-        self._device: Optional[torch.device] = None
+        self._device: torch.device | None = None
         self._resolved_device_name = "cuda"
-        self._vision_model: Optional[torch.nn.Module] = None
-        self._clip_image_dispatch_loop: Optional[asyncio.AbstractEventLoop] = None
-        self._clip_image_queue: Optional[asyncio.Queue[Optional[_ClipImageTask]]] = None
+        self._vision_model: torch.nn.Module | None = None
+        self._clip_image_dispatch_loop: asyncio.AbstractEventLoop | None = None
+        self._clip_image_queue: asyncio.Queue[_ClipImageTask | None] | None = None
         self._clip_image_loop_ready = threading.Event()
-        self._clip_image_worker: Optional[threading.Thread] = None
+        self._clip_image_worker: threading.Thread | None = None
         self._model_source = MODEL_ID
 
     @property
@@ -165,7 +167,7 @@ class ImageClipRuntime:
             self._clip_image_dispatch_loop = None
             loop.close()
 
-    def _require_clip_image_queue(self) -> asyncio.Queue[Optional[_ClipImageTask]]:
+    def _require_clip_image_queue(self) -> asyncio.Queue[_ClipImageTask | None]:
         queue = self._clip_image_queue
         if queue is None:
             raise RuntimeError("Image-CLIP queue is not initialized.")
@@ -196,7 +198,7 @@ class ImageClipRuntime:
     async def _collect_clip_image_batch(
         self,
         first_task: _ClipImageTask,
-    ) -> tuple[List[_ClipImageTask], bool]:
+    ) -> tuple[list[_ClipImageTask], bool]:
         batch = [first_task]
         if self._clip_image_batch_size <= 1:
             return batch, False
@@ -211,7 +213,7 @@ class ImageClipRuntime:
                 break
             try:
                 popped = await asyncio.wait_for(queue.get(), timeout=remaining)
-            except asyncio.TimeoutError:
+            except TimeoutError:
                 break
             if popped is None:
                 queue.task_done()
@@ -225,12 +227,12 @@ class ImageClipRuntime:
             batch.append(popped)
         return batch, stop_after_batch
 
-    def _handle_clip_image_tasks(self, tasks: List[_ClipImageTask]) -> None:
+    def _handle_clip_image_tasks(self, tasks: list[_ClipImageTask]) -> None:
         if not tasks:
             return
         try:
             results = self._infer_clip_image_tensor_batch([task.payload for task in tasks])
-            for task, result in zip(tasks, results):
+            for task, result in zip(tasks, results, strict=True):
                 self._safe_set_result(task.future, result)
         except Exception as exc:
             LOG.error("Image-CLIP batch inference failed: %s", exc, exc_info=True)
@@ -268,7 +270,7 @@ class ImageClipRuntime:
                     self._model_source,
                     cache_dir=str(self.hf_cache_dir),
                     local_files_only=HF_LOCAL_FILES_ONLY,
-                    torch_dtype=torch.float32,
+                    dtype=torch.float32,
                 )
                 vision_model = _VisionModelWrapper(loaded_model)
                 del loaded_model
@@ -334,7 +336,7 @@ class ImageClipRuntime:
         chw = np.transpose(normalized, (2, 0, 1))
         return np.ascontiguousarray(chw, dtype=np.float32)
 
-    def _infer_clip_image_tensor_batch(self, tensors: List[np.ndarray]) -> List[List[float]]:
+    def _infer_clip_image_tensor_batch(self, tensors: list[np.ndarray]) -> list[list[float]]:
         if self._vision_model is None or self._device is None:
             raise RuntimeError("Image-CLIP model is not loaded.")
         if not tensors:
@@ -419,10 +421,10 @@ class ImageClipRuntime:
                 asyncio.wrap_future(task.future),
                 timeout=self._execution_timeout_seconds,
             )
-        except asyncio.TimeoutError as exc:
+        except TimeoutError as exc:
             raise RuntimeError(f"推理任务执行超时（>{self._execution_timeout_seconds}s）") from exc
 
-    async def get_image_embedding_async(self, image: np.ndarray) -> List[float]:
+    async def get_image_embedding_async(self, image: np.ndarray) -> list[float]:
         if not self._loaded:
             await asyncio.to_thread(self.load)
 
@@ -455,8 +457,8 @@ class ImageClipRuntime:
         if not future.done():
             future.set_exception(exc)
 
-    async def _shutdown_clip_image_queue_async(self) -> List[_ClipImageTask]:
-        pending: List[_ClipImageTask] = []
+    async def _shutdown_clip_image_queue_async(self) -> list[_ClipImageTask]:
+        pending: list[_ClipImageTask] = []
         queue = self._clip_image_queue
         if queue is None:
             return pending
@@ -475,7 +477,7 @@ class ImageClipRuntime:
     def release(self) -> None:
         with self._load_lock:
             self._stopping = True
-            pending_tasks: List[_ClipImageTask] = []
+            pending_tasks: list[_ClipImageTask] = []
 
             clip_queue_loop = self._clip_image_dispatch_loop
             if clip_queue_loop is not None:

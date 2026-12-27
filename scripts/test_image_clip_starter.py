@@ -4,7 +4,6 @@ import types
 import unittest
 from pathlib import Path
 
-
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 STARTER_PATH = PROJECT_ROOT / "image-clip" / "starter.py"
 IMAGE_CLIP_APP_DIR = str((PROJECT_ROOT / "image-clip" / "app").resolve())

@@ -1,9 +1,10 @@
+from __future__ import annotations
+
 import asyncio
 import logging
 import os
 import sys
 from contextlib import asynccontextmanager
-from typing import Optional, Tuple
 
 import cv2
 import numpy as np
@@ -32,7 +33,7 @@ API_AUTH_KEY_DEFAULT = "mt_photos_ai_extra"
 API_KEY_NAME = "api-key"
 MAX_IMAGE_SIDE = 10000
 api_key_header = APIKeyHeader(name=API_KEY_NAME, auto_error=False)
-runtime_instance: Optional[ImageClipRuntime] = None
+runtime_instance: ImageClipRuntime | None = None
 
 
 def _resolve_log_level() -> tuple[str, int]:
@@ -99,7 +100,7 @@ def _get_api_auth_key() -> str:
     return os.environ.get("API_AUTH_KEY", API_AUTH_KEY_DEFAULT)
 
 
-async def get_api_key(api_key_header: str = Depends(api_key_header)):
+async def get_api_key(api_key_header: str | None = Depends(api_key_header)) -> None:
     api_auth_key = _get_api_auth_key()
     if not api_auth_key or api_auth_key == "no-key":
         return
@@ -111,7 +112,7 @@ async def get_api_key(api_key_header: str = Depends(api_key_header)):
         )
 
 
-def _decode_first_gif_frame(contents: bytes) -> Tuple[Optional[np.ndarray], Optional[str]]:
+def _decode_first_gif_frame(contents: bytes) -> tuple[np.ndarray | None, str | None]:
     buffer = np.frombuffer(contents, np.uint8)
     errors: list[str] = []
 
@@ -142,7 +143,7 @@ def _decode_first_gif_frame(contents: bytes) -> Tuple[Optional[np.ndarray], Opti
     return decoded, None
 
 
-async def read_image_from_upload(file: UploadFile) -> Tuple[Optional[np.ndarray], Optional[str]]:
+async def read_image_from_upload(file: UploadFile) -> tuple[np.ndarray | None, str | None]:
     contents = await file.read()
     img = None
 
@@ -203,7 +204,7 @@ async def lifespan(app: FastAPI):
 app = FastAPI(
     title="MT-Photos Image-CLIP 服务",
     description="一个独立部署的 QA-CLIP Image-CLIP CUDA 服务。",
-    version="2.2.0-imageclip",
+    version="2.3.0-imageclip",
     lifespan=lifespan,
 )
 

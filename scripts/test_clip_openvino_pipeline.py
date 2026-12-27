@@ -67,9 +67,9 @@ except Exception:
     sys.modules["insightface"] = fake_insightface
     sys.modules["insightface.app"] = fake_insightface_app
 
-from models.constants import CLIP_IMAGE_RESOLUTION, _CLIP_IMAGE_MEAN, _CLIP_IMAGE_STD
-from models.runtime import AIModels
 import scripts.convert as convert_module
+from models.constants import _CLIP_IMAGE_MEAN, _CLIP_IMAGE_STD, CLIP_IMAGE_RESOLUTION
+from models.runtime import AIModels
 
 
 class _FakeVisionBackbone(torch.nn.Module):
@@ -183,6 +183,7 @@ class ClipOpenvinoPipelineTests(unittest.TestCase):
         ov_model = ov.convert_model(
             model,
             example_input=torch.randn(1, 3, CLIP_IMAGE_RESOLUTION, CLIP_IMAGE_RESOLUTION),
+            dynamo=True,
         )
         ov.save_model(ov_model, temp_model_path, compress_to_fp16=True)
         return temp_model_path, temp_dir

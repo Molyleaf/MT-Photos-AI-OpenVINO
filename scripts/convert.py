@@ -6,7 +6,6 @@ import time
 from pathlib import Path
 from typing import Any
 
-
 logging.basicConfig(level=logging.INFO, format="%(asctime)s - %(levelname)s - %(message)s")
 
 MODEL_ID = "TencentARC/QA-CLIP-ViT-L-14"
@@ -137,9 +136,7 @@ def _snapshot_is_populated(snapshot_path: Path) -> bool:
         return True
     if any(snapshot_path.glob("model-*.safetensors")):
         return True
-    if any(snapshot_path.glob("pytorch_model-*.bin")):
-        return True
-    return False
+    return any(snapshot_path.glob("pytorch_model-*.bin"))
 
 
 def _load_hf_model(auto_model_cls: Any) -> tuple[Any, str]:
@@ -223,7 +220,7 @@ def _convert_vision_branch(model: Any, ov: Any, torch: Any, nn: Any) -> None:
 
     vision_wrapper = VisionModelWrapper(model).eval()
     dummy_input = torch.randn(1, 3, INPUT_RESOLUTION, INPUT_RESOLUTION)
-    ov_model = ov.convert_model(vision_wrapper, example_input=dummy_input)
+    ov_model = ov.convert_model(vision_wrapper, example_input=dummy_input, dynamo=True)
     _save_branch_exports(branch_name="vision", ov=ov, ov_model=ov_model)
     del ov_model
     del dummy_input
@@ -274,7 +271,7 @@ def _convert_text_branch(model: Any, ov: Any, torch: Any, nn: Any) -> None:
         "input_ids": torch.randint(0, vocab_size, (1, CONTEXT_LENGTH), dtype=torch.long),
         "attention_mask": torch.ones(1, CONTEXT_LENGTH, dtype=torch.long),
     }
-    ov_model = ov.convert_model(text_wrapper, example_input=dummy_inputs)
+    ov_model = ov.convert_model(text_wrapper, example_input=dummy_inputs, dynamo=True)
     _save_branch_exports(branch_name="text", ov=ov, ov_model=ov_model)
     del ov_model
     del dummy_inputs

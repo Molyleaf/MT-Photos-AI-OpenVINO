@@ -43,7 +43,11 @@ def _export_precision_pair(*, baseline_dir: Path, candidate_dir: Path) -> None:
     candidate_dir.mkdir(parents=True, exist_ok=True)
 
     vision_model = _SmallPrecisionVisionModel().eval()
-    vision_ov_model = ov.convert_model(vision_model, example_input=torch.randn(1, 3, 224, 224))
+    vision_ov_model = ov.convert_model(
+        vision_model,
+        example_input=torch.randn(1, 3, 224, 224),
+        dynamo=True,
+    )
     ov.save_model(vision_ov_model, baseline_dir / "openvino_image_fp32.xml", compress_to_fp16=False)
     ov.save_model(vision_ov_model, candidate_dir / "openvino_image_fp16.xml", compress_to_fp16=True)
 
@@ -54,6 +58,7 @@ def _export_precision_pair(*, baseline_dir: Path, candidate_dir: Path) -> None:
             "input_ids": torch.randint(0, 128, (1, 77), dtype=torch.long),
             "attention_mask": torch.ones(1, 77, dtype=torch.long),
         },
+        dynamo=True,
     )
     ov.save_model(text_ov_model, baseline_dir / "openvino_text_fp32.xml", compress_to_fp16=False)
     ov.save_model(text_ov_model, candidate_dir / "openvino_text_fp16.xml", compress_to_fp16=True)
