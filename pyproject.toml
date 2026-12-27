@@ -1,13 +1,12 @@
 [project]
 name = "mt-photos-ai-openvino"
-version = "2.3.0"
-description = "MT-Photos AI unified inference service powered by OpenVINO"
+version = "2.0.0"
+description = "MT-Photos AI unified pure-CPU resident high-concurrency service (EmbeddingGemma 2 + RapidOCR + InsightFace)"
 readme = "README.md"
 license = { file = "LICENSE" }
 requires-python = ">=3.13,<3.15"
 dependencies = [
     "fastapi>=0.168.0",
-    "httpx>=0.29.0",
     "insightface>=2.2",
     "numpy>=2.4.0,<2.6.0",
     "onnx>=1.24.0",
@@ -19,37 +18,15 @@ dependencies = [
     "python-multipart>=0.0.37",
     "pyyaml>=6.0.5",
     "rapidocr>=3.10.1",
-    "transitions>=0.9.3",
+    "tokenizers>=0.21.0",
     "uvicorn>=0.58.0",
 ]
 
 [dependency-groups]
 dev = [
+    "httpx>=0.29.0",
     "pytest>=9.0.0",
     "ruff>=0.17.0",
-]
-convert = [
-    "safetensors>=0.8.0",
-    "torch>=2.16.0",
-    "transformers>=5.27.0",
-]
-text-clip = [
-    "fastapi>=0.168.0",
-    "numpy>=2.4.0,<2.6.0",
-    "openvino>=2026.5.0",
-    "pydantic>=2.14.0",
-    "uvicorn>=0.58.0",
-]
-image-clip = [
-    "fastapi>=0.168.0",
-    "numpy>=2.4.0,<2.6.0",
-    "opencv-python-headless>=5.1.0",
-    "pydantic>=2.14.0",
-    "python-multipart>=0.0.37",
-    "safetensors>=0.8.0",
-    "torch>=2.16.0",
-    "transformers>=5.27.0",
-    "uvicorn>=0.58.0",
 ]
 
 [tool.uv]
@@ -71,7 +48,7 @@ extend-exclude = [
     "example",
     "models",
     "cache",
-    "text-clip/app/models/QA-CLIP",
+    "logs",
 ]
 
 [tool.ruff.lint]
@@ -79,24 +56,12 @@ select = ["E", "F", "I", "UP", "B", "SIM"]
 ignore = ["E501", "SIM105", "SIM117"]
 
 [tool.ruff.lint.isort]
-known-first-party = [
-    "bootstrap",
-    "image_io",
-    "models",
-    "non_text_process",
-    "scripts",
-    "server",
-    "text_clip_proxy",
-]
+known-first-party = ["app", "scripts"]
 
 [tool.ruff.lint.per-file-ignores]
 "app/server.py" = ["B008"]
-"app/models/runtime.py" = ["E402"]
-"text-clip/app/server.py" = ["B008", "E402"]
-"text-clip/app/models/runtime.py" = ["E402"]
-"image-clip/app/server.py" = ["B008"]
-"scripts/*.py" = ["E402"]
 
 [tool.pytest.ini_options]
-testpaths = ["scripts"]
+pythonpath = ["."]
+testpaths = ["tests"]
 python_files = ["test_*.py"]

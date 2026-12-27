@@ -16,6 +16,7 @@ torchinductor_*/
 models/insightface
 models/qa-clip
 models/rapidocr
+models/embeddinggemma-2
 cache/
 example/
 
