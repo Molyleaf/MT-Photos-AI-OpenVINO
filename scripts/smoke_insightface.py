@@ -4,8 +4,9 @@ import gc
 import json
 import os
 import sys
+from collections.abc import Iterable, Sequence
 from pathlib import Path
-from typing import Any, Iterable, List, Sequence
+from typing import Any
 
 import cv2
 import numpy as np
@@ -48,6 +49,7 @@ def _parse_args() -> argparse.Namespace:
 
 def _configure_env(device: str) -> None:
     os.environ.setdefault("NO_ALBUMENTATIONS_UPDATE", "1")
+    os.environ.setdefault("OPENVINO_TELEMETRY_OPTOUT", "1")
     os.environ.setdefault("INFERENCE_DEVICE", "CPU")
     os.environ.setdefault("CLIP_INFERENCE_DEVICE", "CPU")
     os.environ["INSIGHTFACE_OV_DEVICE"] = str(device).strip().upper()
@@ -85,7 +87,7 @@ def _load_bgr(path: Path) -> np.ndarray:
     return np.ascontiguousarray(image)
 
 
-def _resolve_sample_images() -> List[Path]:
+def _resolve_sample_images() -> list[Path]:
     import insightface
 
     data_dir = Path(insightface.__file__).resolve().parent / "data" / "images"
@@ -102,7 +104,7 @@ def _resolve_sample_images() -> List[Path]:
     return resolved
 
 
-def _build_smoke_samples() -> List[tuple[str, np.ndarray]]:
+def _build_smoke_samples() -> list[tuple[str, np.ndarray]]:
     sample_paths = _resolve_sample_images()
     base_samples = [(path.name, _load_bgr(path)) for path in sample_paths]
     samples = list(base_samples)
@@ -122,7 +124,7 @@ def _build_smoke_samples() -> List[tuple[str, np.ndarray]]:
     return samples[:4]
 
 
-async def _collect_local_results_concurrent(models: AIModels, images: Sequence[np.ndarray]) -> List[Any]:
+async def _collect_local_results_concurrent(models: AIModels, images: Sequence[np.ndarray]) -> list[Any]:
     coroutines = [
         models.get_face_representation_async(image.copy())
         for image in images
@@ -138,7 +140,7 @@ def _cosine_similarity(left: np.ndarray, right: np.ndarray) -> float:
     return float(np.dot(left, right) / (left_norm * right_norm))
 
 
-def _sort_native_faces(faces: Iterable[Any]) -> List[Any]:
+def _sort_native_faces(faces: Iterable[Any]) -> list[Any]:
     return sorted(
         list(faces),
         key=lambda face: (
@@ -150,7 +152,7 @@ def _sort_native_faces(faces: Iterable[Any]) -> List[Any]:
     )
 
 
-def _sort_local_results(results: Iterable[Any]) -> List[Any]:
+def _sort_local_results(results: Iterable[Any]) -> list[Any]:
     return sorted(
         list(results),
         key=lambda item: (
@@ -162,7 +164,7 @@ def _sort_local_results(results: Iterable[Any]) -> List[Any]:
     )
 
 
-def _compare_native_vs_local(image_name: str, local_results: Sequence[Any], native_faces: Sequence[Any]) -> List[dict[str, Any]]:
+def _compare_native_vs_local(image_name: str, local_results: Sequence[Any], native_faces: Sequence[Any]) -> list[dict[str, Any]]:
     local_sorted = _sort_local_results(local_results)
     native_sorted = _sort_native_faces(native_faces)
     if len(local_sorted) != len(native_sorted):
@@ -171,8 +173,8 @@ def _compare_native_vs_local(image_name: str, local_results: Sequence[Any], nati
             f"local={len(local_sorted)} native={len(native_sorted)}"
         )
 
-    comparisons: List[dict[str, Any]] = []
-    for index, (local_result, native_face) in enumerate(zip(local_sorted, native_sorted)):
+    comparisons: list[dict[str, Any]] = []
+    for index, (local_result, native_face) in enumerate(zip(local_sorted, native_sorted, strict=True)):
         local_embedding = np.asarray(local_result.embedding, dtype=np.float32)
         native_embedding = np.asarray(native_face.embedding, dtype=np.float32)
         cosine = _cosine_similarity(local_embedding, native_embedding)
@@ -221,8 +223,8 @@ def _collect_aligned_faces(
     rec_model: Any,
     images: Sequence[np.ndarray],
 ) -> tuple[list[np.ndarray], list[dict[str, Any]]]:
-    aligned_faces: List[np.ndarray] = []
-    detection_checks: List[dict[str, Any]] = []
+    aligned_faces: list[np.ndarray] = []
+    detection_checks: list[dict[str, Any]] = []
     rec_image_size = int(rec_model.input_size[0])
     for index, image in enumerate(images):
         detections, kpss = models._detect_faces_native(
@@ -259,12 +261,13 @@ def _compare_represent_microbatch(
     sample_names: Sequence[str],
     sequential_results: Sequence[Any],
     concurrent_results: Sequence[Any],
-) -> List[dict[str, Any]]:
-    comparisons: List[dict[str, Any]] = []
+) -> list[dict[str, Any]]:
+    comparisons: list[dict[str, Any]] = []
     for sample_name, sequential_result, concurrent_result in zip(
         sample_names,
         sequential_results,
         concurrent_results,
+        strict=True,
     ):
         sequential_sorted = _sort_local_results(sequential_result)
         concurrent_sorted = _sort_local_results(concurrent_result)
@@ -277,7 +280,7 @@ def _compare_represent_microbatch(
         bbox_delta = 0.0
         score_delta = 0.0
         min_cosine = 1.0
-        for sequential_face, concurrent_face in zip(sequential_sorted, concurrent_sorted):
+        for sequential_face, concurrent_face in zip(sequential_sorted, concurrent_sorted, strict=True):
             sequential_embedding = np.asarray(sequential_face.embedding, dtype=np.float32)
             concurrent_embedding = np.asarray(concurrent_face.embedding, dtype=np.float32)
             min_cosine = min(
@@ -347,7 +350,7 @@ def _compare_recognition_batch(
     if batch_embeddings.ndim == 1:
         batch_embeddings = batch_embeddings.reshape(1, -1)
 
-    single_embeddings_list: List[np.ndarray] = []
+    single_embeddings_list: list[np.ndarray] = []
     for face in aligned_faces:
         single_embedding = np.asarray(rec_model.get_feat(face), dtype=np.float32)
         if single_embedding.ndim == 1:
@@ -367,7 +370,7 @@ def _compare_recognition_batch(
         )
 
     min_cosine = 1.0
-    for batch_embedding, single_embedding in zip(batch_embeddings, single_embeddings):
+    for batch_embedding, single_embedding in zip(batch_embeddings, single_embeddings, strict=True):
         cosine = _cosine_similarity(
             np.asarray(batch_embedding, dtype=np.float32),
             np.asarray(single_embedding, dtype=np.float32),
@@ -385,8 +388,8 @@ def _compare_recognition_batch(
     }
 
 
-async def _collect_local_results(models: AIModels, images: Sequence[np.ndarray]) -> List[Any]:
-    results: List[Any] = []
+async def _collect_local_results(models: AIModels, images: Sequence[np.ndarray]) -> list[Any]:
+    results: list[Any] = []
     for image in images:
         results.append(await models.get_face_representation_async(image.copy()))
     return results
@@ -441,9 +444,9 @@ def main() -> int:
         concurrent_results = asyncio.run(_collect_local_results_concurrent(models, sample_images))
         native_results = [face_app.get(image.copy(), max_num=0) for image in sample_images]
 
-        semantic_checks: List[dict[str, Any]] = []
+        semantic_checks: list[dict[str, Any]] = []
         semantic_sample_count = 0
-        for sample_name, local_result, native_result in zip(sample_names, local_results, native_results):
+        for sample_name, local_result, native_result in zip(sample_names, local_results, native_results, strict=True):
             if not native_result:
                 continue
             semantic_sample_count += 1

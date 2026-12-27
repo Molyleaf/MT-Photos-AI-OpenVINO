@@ -1,39 +1,50 @@
+from __future__ import annotations
+
 import asyncio
+import json
 import os
 import shutil
 import threading
 import time
-from abc import abstractmethod, ABC
+from abc import ABC, abstractmethod
+from collections.abc import Callable
 from concurrent.futures import (
     Future,
     ThreadPoolExecutor,
-    TimeoutError as FutureTimeoutError,
     as_completed,
+)
+from concurrent.futures import (
+    TimeoutError as FutureTimeoutError,
 )
 from contextlib import AbstractAsyncContextManager, AbstractContextManager
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Tuple, cast
+from typing import Any, cast
 
 import cv2
 import numpy as np
-import onnx
-import onnxruntime as ort
-from insightface.app import FaceAnalysis
 
 from .common import (
-    _AdmissionController,
-    _FaceInferenceTask,
-    _InferenceCancelled,
     NonTextFamily,
+    _AdmissionController,
     _as_bool,
     _as_contiguous_bgr_uint8,
     _as_int,
+    _FaceInferenceTask,
+    _InferenceCancelled,
     _normalize_non_text_openvino_device,
     _resolve_non_text_openvino_runtime_device,
 )
-from .constants import INFERENCE_DEVICE, INSIGHTFACE_SINGLE_LANE, LOG, MODEL_NAME
+from .constants import INSIGHTFACE_SINGLE_LANE, LOG, MODEL_NAME
 from .schemas import FacialArea, RepresentResult
+
+# Lazy-loaded heavy dependencies (also patchable in unit tests).
+onnx: Any = None
+ort: Any = None
+FaceAnalysis: Any = None
+
+_ORT_OPENVINO_EP_LOCK = threading.Lock()
+_ORT_OPENVINO_EP_REGISTERED_NAME: str | None = None
 
 _INSIGHTFACE_ARCFACE_TEMPLATE = np.array(
     [
@@ -48,20 +59,170 @@ _INSIGHTFACE_ARCFACE_TEMPLATE = np.array(
 _INSIGHTFACE_BATCH_DIM_PARAM = "batch"
 
 
+def _get_onnx() -> Any:
+    global onnx
+    if onnx is None:
+        import onnx as _onnx
+
+        onnx = _onnx
+    return onnx
+
+
+def _get_ort() -> Any:
+    global ort
+    if ort is None:
+        import onnxruntime as _ort
+
+        ort = _ort
+    return ort
+
+
+def _get_face_analysis_cls() -> Any:
+    global FaceAnalysis
+    os.environ.setdefault("NO_ALBUMENTATIONS_UPDATE", "1")
+    if FaceAnalysis is None:
+        from insightface.app import FaceAnalysis as _FaceAnalysis
+
+        FaceAnalysis = _FaceAnalysis
+    return FaceAnalysis
+
+
+def _ensure_ort_openvino_ep_registered(ort_mod: Any) -> tuple[str, bool]:
+    """
+    Ensure OpenVINOExecutionProvider is available in ONNX Runtime.
+    Returns (ep_name, is_plugin_ep).
+    Prefers the modern standalone plugin package `onnxruntime-ep-openvino`
+    and falls back to built-in `OpenVINOExecutionProvider` if `onnxruntime-openvino`
+    is installed instead. Raises immediately if neither is available.
+    """
+    global _ORT_OPENVINO_EP_REGISTERED_NAME
+    with _ORT_OPENVINO_EP_LOCK:
+        if _ORT_OPENVINO_EP_REGISTERED_NAME is not None:
+            return _ORT_OPENVINO_EP_REGISTERED_NAME, True
+
+        try:
+            import onnxruntime_ep_openvino as ov_ep
+        except ImportError:
+            ov_ep = None
+
+        if ov_ep is not None:
+            ep_name = str(ov_ep.get_ep_name())
+            library_path = str(ov_ep.get_library_path())
+            register_fn = getattr(ort_mod, "register_execution_provider_library", None)
+            if not callable(register_fn):
+                raise RuntimeError(
+                    "Installed onnxruntime does not expose register_execution_provider_library() "
+                    "required by onnxruntime-ep-openvino. No silent fallback is allowed."
+                )
+            try:
+                register_fn(ep_name, library_path)
+            except Exception as exc:
+                if "already registered" not in str(exc).lower():
+                    raise RuntimeError(
+                        f"Failed to register OpenVINO plugin EP from {library_path}: {exc}. "
+                        "No silent fallback is allowed."
+                    ) from exc
+            _ORT_OPENVINO_EP_REGISTERED_NAME = ep_name
+            return ep_name, True
+
+        available_providers = [str(p) for p in ort_mod.get_available_providers()]
+        if "OpenVINOExecutionProvider" in available_providers:
+            return "OpenVINOExecutionProvider", False
+
+        raise RuntimeError(
+            "OpenVINOExecutionProvider is unavailable in ONNX Runtime "
+            f"(available_providers={available_providers}). "
+            "Install onnxruntime-ep-openvino. No silent fallback is allowed."
+        )
+
+
+def _select_ort_openvino_ep_devices(
+    ort_mod: Any,
+    ep_name: str,
+    provider_device: str,
+) -> tuple[list[Any], list[str]]:
+    all_ep_devices = [
+        device
+        for device in ort_mod.get_ep_devices()
+        if str(getattr(device, "ep_name", "")) == ep_name
+    ]
+    if not all_ep_devices:
+        raise RuntimeError(
+            f"ONNX Runtime reported no devices for plugin EP {ep_name}. "
+            "No silent fallback is allowed."
+        )
+
+    def _ov_device_name(device: Any) -> str:
+        metadata = getattr(device, "ep_metadata", {}) or {}
+        return str(metadata.get("ov_device", "")).strip().upper()
+
+    target = str(provider_device or "").strip().upper()
+    matched: list[Any] = []
+    if target == "AUTO":
+        gpu_devices = [d for d in all_ep_devices if _ov_device_name(d).startswith("GPU")]
+        if gpu_devices:
+            matched = [gpu_devices[0]]
+        else:
+            cpu_devices = [
+                d for d in all_ep_devices if _ov_device_name(d) == "CPU" or _ov_device_name(d).startswith("CPU")
+            ]
+            if cpu_devices:
+                matched = [cpu_devices[0]]
+    elif target == "GPU":
+        gpu_devices = [d for d in all_ep_devices if _ov_device_name(d).startswith("GPU")]
+        if gpu_devices:
+            matched = [gpu_devices[0]]
+    elif target.startswith("GPU."):
+        matched = [d for d in all_ep_devices if _ov_device_name(d) == target][:1]
+    elif target == "CPU":
+        matched = [
+            d for d in all_ep_devices if _ov_device_name(d) == "CPU" or _ov_device_name(d).startswith("CPU")
+        ][:1]
+    elif target == "NPU":
+        matched = [d for d in all_ep_devices if _ov_device_name(d).startswith("NPU")][:1]
+    elif target.startswith("NPU."):
+        matched = [d for d in all_ep_devices if _ov_device_name(d) == target][:1]
+    else:
+        matched = [d for d in all_ep_devices if _ov_device_name(d) == target][:1]
+
+    if not matched:
+        available = [_ov_device_name(d) for d in all_ep_devices]
+        raise RuntimeError(
+            f"OpenVINO plugin EP has no matching device for requested={target}; "
+            f"available={available}. No silent fallback is allowed."
+        )
+
+    return matched, [_ov_device_name(d) for d in matched]
+
+
+def _device_matches_expected(actual_device: str, expected_device: str) -> bool:
+    actual = str(actual_device or "").strip().upper()
+    expected = str(expected_device or "").strip().upper()
+    if not expected or not actual:
+        return True
+    if actual == expected:
+        return True
+    if expected in {"GPU", "CPU", "NPU"} and actual.startswith(f"{expected}."):
+        return True
+    return expected == "AUTO" and (
+        actual.startswith("GPU") or actual.startswith("CPU") or actual.startswith("NPU")
+    )
+
+
 @dataclass(frozen=True)
 class _LoadedInsightFaceRuntime:
-    face_app: FaceAnalysis
+    face_app: Any
     runtime_root: Path
-    provider_runtime: Dict[str, Dict[str, Any]]
-    det_session_shapes: Dict[str, Any]
-    rec_session_shapes: Dict[str, Any]
+    provider_runtime: dict[str, dict[str, Any]]
+    det_session_shapes: dict[str, Any]
+    rec_session_shapes: dict[str, Any]
 
 
 @dataclass(slots=True)
 class _PendingInsightFaceRecognition:
     task_index: int
-    face_meta: List[Tuple[np.ndarray, float]]
-    aligned_faces: List[np.ndarray]
+    face_meta: list[tuple[np.ndarray, float]]
+    aligned_faces: list[np.ndarray]
 
 
 def _estimate_similarity_transform_matrix(src: Any, dst: Any) -> np.ndarray:
@@ -151,23 +312,26 @@ def _estimate_insightface_norm_matrix(
 
 class InsightFaceMixin(ABC):
     core: Any
-    ov_cache_dir: Optional[Path]
+    ov_cache_dir: Path | None
     insightface_root: Path
     insightface_model_root: Path
-    _face_engine: Optional[FaceAnalysis]
+    _face_engine: Any
     _face_load_lock: Any
+    _face_worker_lock: Any
     _face_admission: _AdmissionController
     _face_preprocess_worker_count: int
     _face_batch_size: int
     _face_batch_wait_seconds: float
     _face_queue_capacity: int
-    _face_dispatch_loop: Optional[asyncio.AbstractEventLoop]
-    _face_task_queue: Optional[asyncio.Queue[Optional[_FaceInferenceTask]]]
+    _face_dispatch_loop: asyncio.AbstractEventLoop | None
+    _face_task_queue: asyncio.Queue[_FaceInferenceTask | None] | None
     _face_loop_ready: Any
-    _face_worker: Optional[threading.Thread]
-    _face_preprocess_executor: ThreadPoolExecutor
-    _face_preprocess_device: Optional[str]
+    _face_worker: threading.Thread | None
+    _face_preprocess_executor: ThreadPoolExecutor | None
+    _face_preprocess_device: str | None
     _execution_timeout_seconds: int
+    _queue_timeout_seconds: int
+    _stopping: bool
 
     @abstractmethod
     def _load_family_serialized(self, family: NonTextFamily, loader: Any) -> None:
@@ -262,9 +426,9 @@ class InsightFaceMixin(ABC):
 
     @staticmethod
     def _prepare_insightface_models(
-        face_app: FaceAnalysis,
+        face_app: Any,
         *,
-        det_size: Tuple[int, int],
+        det_size: tuple[int, int],
         det_thresh: float,
     ) -> None:
         det_model = getattr(face_app, "det_model", None)
@@ -299,7 +463,7 @@ class InsightFaceMixin(ABC):
         img: np.ndarray,
         max_num: int = 0,
         metric: str = "default",
-    ) -> Tuple[np.ndarray, Optional[np.ndarray]]:
+    ) -> tuple[np.ndarray, np.ndarray | None]:
         image = _as_contiguous_bgr_uint8(img, context="InsightFace detector")
         try:
             detections, kpss = det_model.detect(image, max_num=max_num, metric=metric)
@@ -310,7 +474,11 @@ class InsightFaceMixin(ABC):
             None if kpss is None else np.asarray(kpss, dtype=np.float32),
         )
 
-    def _get_face_embeddings_native(self, rec_model: Any, aligned_faces: List[np.ndarray]) -> np.ndarray:
+    def _get_face_embeddings_native(
+        self,
+        rec_model: Any,
+        aligned_faces: list[np.ndarray],
+    ) -> np.ndarray:
         if not aligned_faces:
             return np.empty((0, 0), dtype=np.float32)
 
@@ -341,10 +509,10 @@ class InsightFaceMixin(ABC):
         )
 
     @staticmethod
-    def _normalize_ort_shape(shape: Any) -> Tuple[Any, ...]:
+    def _normalize_ort_shape(shape: Any) -> tuple[Any, ...]:
         if isinstance(shape, (list, tuple)):
             return tuple(shape)
-        return tuple()
+        return ()
 
     @classmethod
     def _shape_has_static_batch_one(cls, shape: Any) -> bool:
@@ -358,7 +526,7 @@ class InsightFaceMixin(ABC):
             return False
 
     @classmethod
-    def _format_ort_shape(cls, shape: Any) -> List[str]:
+    def _format_ort_shape(cls, shape: Any) -> list[str]:
         return [
             "None" if item is None else str(item)
             for item in cls._normalize_ort_shape(shape)
@@ -376,19 +544,20 @@ class InsightFaceMixin(ABC):
         return True
 
     @classmethod
-    def _onnx_dim_value(cls, dim: Any) -> Optional[int]:
+    def _onnx_dim_value(cls, dim: Any) -> int | None:
         if not cls._onnx_dim_has_value(dim):
             return None
         return int(dim.dim_value)
 
     @classmethod
     def _save_patched_insightface_model(cls, model: Any, src: Path, dst: Path) -> None:
+        onnx_mod = _get_onnx()
         dst.parent.mkdir(parents=True, exist_ok=True)
         temp_path = dst.with_suffix(f"{dst.suffix}.tmp")
         if temp_path.exists():
             temp_path.unlink()
         try:
-            onnx.save(model, str(temp_path))
+            onnx_mod.save(model, str(temp_path))
             os.replace(temp_path, dst)
             shutil.copystat(src, dst)
         finally:
@@ -403,7 +572,7 @@ class InsightFaceMixin(ABC):
         return bool(output_dims) and cls._onnx_dim_value(output_dims[0]) is None
 
     @classmethod
-    def _normalize_insightface_recognition_state(cls, rec_model: Any) -> Dict[str, List[str]]:
+    def _normalize_insightface_recognition_state(cls, rec_model: Any) -> dict[str, list[str]]:
         if rec_model is None:
             raise RuntimeError("InsightFace recognition model is missing.")
 
@@ -437,7 +606,7 @@ class InsightFaceMixin(ABC):
         }
 
     @classmethod
-    def _normalize_insightface_detector_session_state(cls, det_model: Any) -> Dict[str, Any]:
+    def _normalize_insightface_detector_session_state(cls, det_model: Any) -> dict[str, Any]:
         if det_model is None:
             raise RuntimeError("InsightFace detection model is missing.")
 
@@ -491,20 +660,21 @@ class InsightFaceMixin(ABC):
     def _prepare_batched_insightface_recognition_model(cls, src: Path, dst: Path) -> None:
         if not src.is_file():
             raise FileNotFoundError(f"InsightFace required model missing: {src}")
-        if onnx is None:
+        onnx_mod = _get_onnx()
+        if onnx_mod is None:
             raise RuntimeError(
                 "InsightFace batched recognition metadata patch requires the 'onnx' package."
             )
 
         if dst.is_file() and dst.stat().st_mtime_ns >= src.stat().st_mtime_ns:
             try:
-                existing_model = onnx.load(str(dst))
+                existing_model = onnx_mod.load(str(dst))
                 if cls._insightface_recognition_model_has_dynamic_output_batch(existing_model):
                     return
             except Exception:
                 pass
 
-        model = onnx.load(str(src))
+        model = onnx_mod.load(str(src))
         if not model.graph.output:
             raise RuntimeError(f"InsightFace recognition model has no outputs: {src}")
         output_dims = model.graph.output[0].type.tensor_type.shape.dim
@@ -544,24 +714,44 @@ class InsightFaceMixin(ABC):
         self._prepare_batched_insightface_recognition_model(rec_src, rec_runtime)
         return runtime_root
 
-    def _build_insightface_provider_options(self, provider_device: str) -> Dict[str, str]:
-        provider_options: Dict[str, str] = {
+    def _build_insightface_provider_options(
+        self,
+        provider_device: str,
+        *,
+        plugin_ep: bool = True,
+    ) -> dict[str, str]:
+        enable_throttling = _as_bool(
+            os.environ.get("INSIGHTFACE_OV_ENABLE_OPENCL_THROTTLING"),
+            False,
+        )
+        num_threads = _as_int(os.environ.get("INSIGHTFACE_OV_NUM_THREADS"), -1)
+        if plugin_ep:
+            load_config: dict[str, dict[str, str]] = {
+                "GPU": {"PLUGIN_THROTTLE": "1" if enable_throttling else "0"},
+            }
+            if num_threads > 0:
+                load_config["CPU"] = {"INFERENCE_NUM_THREADS": str(num_threads)}
+            provider_options: dict[str, str] = {
+                "load_config": json.dumps(load_config),
+            }
+            if self.ov_cache_dir is not None:
+                provider_options["cache_dir"] = str(self.ov_cache_dir)
+            return provider_options
+
+        provider_options = {
             "device_type": provider_device,
-            "enable_opencl_throttling": str(
-                _as_bool(os.environ.get("INSIGHTFACE_OV_ENABLE_OPENCL_THROTTLING"), False)
-            ).lower(),
+            "enable_opencl_throttling": str(enable_throttling).lower(),
         }
         if self.ov_cache_dir is not None:
             provider_options["cache_dir"] = str(self.ov_cache_dir)
-        num_threads = _as_int(os.environ.get("INSIGHTFACE_OV_NUM_THREADS"), -1)
         if num_threads > 0:
             provider_options["num_of_threads"] = str(num_threads)
         return provider_options
 
     @staticmethod
-    def _validate_insightface_loaded_modules(face_app: FaceAnalysis) -> None:
+    def _validate_insightface_loaded_modules(face_app: Any) -> None:
         models_map = getattr(face_app, "models", {})
-        loaded_tasks = {str(task_name) for task_name in models_map.keys()}
+        loaded_tasks = {str(task_name) for task_name in models_map}
         required_tasks = {"detection", "recognition"}
         missing_tasks = sorted(required_tasks - loaded_tasks)
         unexpected_tasks = sorted(loaded_tasks - required_tasks)
@@ -573,31 +763,51 @@ class InsightFaceMixin(ABC):
 
     def _instantiate_insightface_face_analysis(
         self,
-        provider_names: List[str],
-        provider_options: Dict[str, str],
-    ) -> Tuple[FaceAnalysis, Path]:
+        provider_names: list[str],
+        provider_options: dict[str, str],
+        *,
+        ep_devices: list[Any] | None = None,
+        bound_ov_devices: list[str] | None = None,
+    ) -> tuple[Any, Path]:
         source_model_dir = self._resolve_insightface_source_model_dir()
         runtime_root = self._prepare_insightface_runtime_root(source_model_dir)
-        init_kwargs: Dict[str, Any] = {
+        session_options = self._build_insightface_session_options(
+            ep_devices=ep_devices,
+            provider_options=provider_options if ep_devices else None,
+        )
+        init_kwargs: dict[str, Any] = {
             "name": MODEL_NAME,
             "root": str(runtime_root),
             "allowed_modules": ["detection", "recognition"],
-            "providers": list(provider_names),
-            "provider_options": [dict(provider_options)],
-            "sess_options": self._build_insightface_session_options(),
+            "sess_options": session_options,
+            "static_shape_sessions": False,
         }
+        if ep_devices:
+            # Plugin EPs (onnxruntime-ep-openvino) attach via sess_options.add_provider_for_devices();
+            # passing providers=[] instructs ORT to honor the bound plugin EP instead of falling back.
+            init_kwargs["providers"] = []
+            init_kwargs["provider_options"] = None
+        else:
+            init_kwargs["providers"] = list(provider_names)
+            init_kwargs["provider_options"] = [dict(provider_options)]
+
+        face_analysis_cls = _get_face_analysis_cls()
         try:
-            face_app = FaceAnalysis(**init_kwargs)
+            face_app = face_analysis_cls(**init_kwargs)
         except TypeError as exc:
             raise RuntimeError(
                 "Installed insightface does not support strict "
                 "FaceAnalysis(name=..., root=..., allowed_modules=..., providers=..., "
-                "provider_options=...) initialization. Compatibility retries are disabled."
+                "provider_options=..., sess_options=..., static_shape_sessions=...) initialization. "
+                "Compatibility retries are disabled."
             ) from exc
         except Exception as exc:
             raise RuntimeError(
                 f"InsightFace strict initialization failed for runtime_root={runtime_root}: {exc}"
             ) from exc
+
+        if bound_ov_devices:
+            face_app._mt_bound_ov_devices = list(bound_ov_devices)
 
         self._validate_insightface_loaded_modules(face_app)
         self._normalize_insightface_recognition_state(
@@ -606,27 +816,39 @@ class InsightFaceMixin(ABC):
         return face_app, runtime_root
 
     @staticmethod
-    def _build_insightface_session_options() -> ort.SessionOptions:
+    def _build_insightface_session_options(
+        *,
+        ep_devices: list[Any] | None = None,
+        provider_options: dict[str, str] | None = None,
+    ) -> Any:
         # Keep ORT from retaining large CPU-side arenas after /represent unload.
-        session_options = ort.SessionOptions()
+        ort_mod = _get_ort()
+        session_options = ort_mod.SessionOptions()
         session_options.enable_cpu_mem_arena = False
         session_options.enable_mem_pattern = False
-        session_options.execution_mode = ort.ExecutionMode.ORT_SEQUENTIAL
+        session_options.execution_mode = ort_mod.ExecutionMode.ORT_SEQUENTIAL
         session_options.inter_op_num_threads = 1
         session_options.intra_op_num_threads = 1
+        if ep_devices:
+            session_options.add_provider_for_devices(ep_devices, dict(provider_options or {}))
         return session_options
 
     def _initialize_loaded_insightface_runtime(
         self,
-        provider_names: List[str],
-        provider_options: Dict[str, str],
+        provider_names: list[str],
+        provider_options: dict[str, str],
         provider_device: str,
+        *,
+        ep_devices: list[Any] | None = None,
+        bound_ov_devices: list[str] | None = None,
     ) -> _LoadedInsightFaceRuntime:
-        face_app: Optional[FaceAnalysis] = None
+        face_app: Any = None
         try:
             face_app, runtime_root = self._instantiate_insightface_face_analysis(
                 provider_names,
                 provider_options,
+                ep_devices=ep_devices,
+                bound_ov_devices=bound_ov_devices,
             )
             det_session_shapes = self._normalize_insightface_detector_session_state(
                 getattr(face_app, "det_model", None)
@@ -643,6 +865,7 @@ class InsightFaceMixin(ABC):
             provider_runtime = self._validate_insightface_openvino_provider(
                 face_app,
                 expected_device_type=provider_device,
+                bound_ov_devices=bound_ov_devices,
             )
             self._configure_insightface_preprocess_backend(provider_device)
             return _LoadedInsightFaceRuntime(
@@ -658,7 +881,7 @@ class InsightFaceMixin(ABC):
             raise
 
     @staticmethod
-    def _disable_insightface_session_fallback(face_app: FaceAnalysis) -> None:
+    def _disable_insightface_session_fallback(face_app: Any) -> None:
         models_map = getattr(face_app, "models", {})
         for task_name in ("detection", "recognition"):
             model = models_map.get(task_name)
@@ -682,13 +905,23 @@ class InsightFaceMixin(ABC):
 
     @staticmethod
     def _validate_insightface_openvino_provider(
-        face_app: FaceAnalysis,
-        expected_device_type: Optional[str] = None,
-    ) -> Dict[str, Dict[str, Any]]:
+        face_app: Any,
+        expected_device_type: str | None = None,
+        bound_ov_devices: list[str] | None = None,
+    ) -> dict[str, dict[str, Any]]:
         models_map = getattr(face_app, "models", {})
-        runtime_state: Dict[str, Dict[str, Any]] = {}
+        runtime_state: dict[str, dict[str, Any]] = {}
         required_tasks = {"detection", "recognition"}
         normalized_expected = str(expected_device_type or "").strip().upper()
+        resolved_bound_devices = (
+            list(bound_ov_devices)
+            if bound_ov_devices is not None
+            else list(getattr(face_app, "_mt_bound_ov_devices", []) or [])
+        )
+        bound_primary_device = (
+            str(resolved_bound_devices[0]).strip().upper() if resolved_bound_devices else ""
+        )
+
         for task_name in sorted(required_tasks):
             model = models_map.get(task_name)
             if model is None:
@@ -708,7 +941,7 @@ class InsightFaceMixin(ABC):
                     "OpenVINOExecutionProvider must be the active primary provider. "
                     "No silent fallback is allowed."
                 )
-            task_state: Dict[str, Any] = {"providers": providers}
+            task_state: dict[str, Any] = {"providers": providers}
             task_state["session_run_fallback_disabled"] = (
                 getattr(session, "_enable_fallback", None) is False
             )
@@ -742,12 +975,19 @@ class InsightFaceMixin(ABC):
                 str(key): str(value) for key, value in openvino_options.items()
             }
             task_state["openvino_options"] = normalized_options
-            actual_device = str(
-                normalized_options.get("device_type", "")
-            ).strip().upper()
+            actual_device = (
+                str(normalized_options.get("device_type", "")).strip().upper()
+                or bound_primary_device
+            )
             task_state["reported_device_type"] = actual_device or None
             task_state["expected_device_type"] = normalized_expected or None
-            if normalized_expected and actual_device and actual_device != normalized_expected:
+            if resolved_bound_devices:
+                task_state["bound_ov_devices"] = list(resolved_bound_devices)
+            if (
+                normalized_expected
+                and actual_device
+                and not _device_matches_expected(actual_device, normalized_expected)
+            ):
                 raise RuntimeError(
                     "InsightFace provider validation failed for task="
                     f"{task_name}, expected device_type={normalized_expected} "
@@ -795,6 +1035,19 @@ class InsightFaceMixin(ABC):
         if isinstance(getattr(model, "center_cache", None), dict):
             model.center_cache.clear()
 
+        pool = getattr(model, "_resolution_session_pool", None)
+        if pool is not None:
+            clear_derived = getattr(pool, "clear_derived", None)
+            if callable(clear_derived):
+                try:
+                    clear_derived()
+                except Exception:
+                    pass
+            try:
+                model._resolution_session_pool = None
+            except Exception:
+                pass
+
         cls._dispose_onnxruntime_session(getattr(model, "session", None))
         if hasattr(model, "session"):
             try:
@@ -817,7 +1070,7 @@ class InsightFaceMixin(ABC):
                 pass
 
     @staticmethod
-    def _dispose_insightface_face_analysis(face_app: Optional[FaceAnalysis]) -> None:
+    def _dispose_insightface_face_analysis(face_app: Any) -> None:
         if face_app is None:
             return
 
@@ -838,7 +1091,7 @@ class InsightFaceMixin(ABC):
             face_app.det_model = None
         except Exception:
             pass
-        for attr_name in ("det_thresh", "det_size"):
+        for attr_name in ("det_thresh", "det_size", "_mt_bound_ov_devices"):
             if not hasattr(face_app, attr_name):
                 continue
             try:
@@ -863,28 +1116,46 @@ class InsightFaceMixin(ABC):
 
     def _load_face_locked(self) -> None:
         core = self._ensure_openvino_runtime()
+        default_inference_device = str(os.environ.get("INFERENCE_DEVICE", "AUTO")).strip() or "AUTO"
         configured_provider_device = _normalize_non_text_openvino_device(
-            os.environ.get("INSIGHTFACE_OV_DEVICE", INFERENCE_DEVICE)
+            os.environ.get("INSIGHTFACE_OV_DEVICE", default_inference_device)
         )
         provider_device = _resolve_non_text_openvino_runtime_device(
             configured_provider_device,
             core.available_devices,
             consumer="ort_ep",
         )
-        provider_options = self._build_insightface_provider_options(provider_device)
-        provider_names = ["OpenVINOExecutionProvider"]
+        ort_mod = _get_ort()
+        ep_name, is_plugin_ep = _ensure_ort_openvino_ep_registered(ort_mod)
+        ep_devices: list[Any] | None = None
+        bound_ov_devices: list[str] | None = None
+        if is_plugin_ep:
+            ep_devices, bound_ov_devices = _select_ort_openvino_ep_devices(
+                ort_mod,
+                ep_name,
+                provider_device,
+            )
+        provider_options = self._build_insightface_provider_options(
+            provider_device,
+            plugin_ep=is_plugin_ep,
+        )
+        provider_names = [ep_name]
         try:
             runtime = self._initialize_loaded_insightface_runtime(
                 provider_names,
                 provider_options,
                 provider_device,
+                ep_devices=ep_devices,
+                bound_ov_devices=bound_ov_devices,
             )
             self._face_engine = runtime.face_app
             LOG.info(
-                "InsightFace loaded with providers=%s configured_device=%s runtime_device=%s preprocess_device=%s provider_options=%s session_options=%s provider_runtime=%s det_session_shapes=%s rec_session_shapes=%s face_lane=%s face_preprocess_workers=%s face_batch=%s/%sms face_admission=%s pipeline=%s (runtime_root=%s)",
+                "InsightFace loaded with providers=%s ep_mode=%s configured_device=%s runtime_device=%s bound_ov_devices=%s preprocess_device=%s provider_options=%s session_options=%s provider_runtime=%s det_session_shapes=%s rec_session_shapes=%s face_lane=%s face_preprocess_workers=%s face_batch=%s/%sms face_admission=%s pipeline=%s (runtime_root=%s)",
                 provider_names,
+                "plugin-ep" if is_plugin_ep else "bundled-ep",
                 configured_provider_device,
                 provider_device,
+                bound_ov_devices or [provider_device],
                 self._face_preprocess_device or "CPU",
                 provider_options,
                 {
@@ -914,12 +1185,12 @@ class InsightFaceMixin(ABC):
             ) from exc
 
     @staticmethod
-    def _raise_if_cancelled(cancel_event: Optional[threading.Event]) -> None:
+    def _raise_if_cancelled(cancel_event: threading.Event | None) -> None:
         if cancel_event is not None and cancel_event.is_set():
             raise _InferenceCancelled("Face task cancelled")
 
     @staticmethod
-    def _set_face_task_result(task: _FaceInferenceTask, value: List[RepresentResult]) -> None:
+    def _set_face_task_result(task: _FaceInferenceTask, value: list[RepresentResult]) -> None:
         task.payload = None
         if not task.future.done():
             task.future.set_result(value)
@@ -932,19 +1203,22 @@ class InsightFaceMixin(ABC):
 
     def _run_face_preprocess_stage(
         self,
-        jobs: List[Callable[[], Any]],
-    ) -> List[Any]:
+        jobs: list[Callable[[], Any]],
+    ) -> list[Any]:
         if not jobs:
             return []
         if self._face_preprocess_worker_count <= 1 or len(jobs) <= 1:
             return [job() for job in jobs]
 
         self._ensure_non_text_task_executors_ready()
+        executor = self._face_preprocess_executor
+        if executor is None:
+            raise RuntimeError("InsightFace preprocess executor is not initialized.")
         futures = {
-            self._face_preprocess_executor.submit(job): index
+            executor.submit(job): index
             for index, job in enumerate(jobs)
         }
-        results: List[Any] = [None] * len(jobs)
+        results: list[Any] = [None] * len(jobs)
         try:
             for future in as_completed(futures):
                 results[futures[future]] = future.result()
@@ -964,8 +1238,8 @@ class InsightFaceMixin(ABC):
         rec_image_size: int,
         cancel_event: threading.Event,
     ) -> _PendingInsightFaceRecognition:
-        face_meta: List[Tuple[np.ndarray, float]] = []
-        aligned_faces: List[np.ndarray] = []
+        face_meta: list[tuple[np.ndarray, float]] = []
+        aligned_faces: list[np.ndarray] = []
         for face_index in range(detections.shape[0]):
             self._raise_if_cancelled(cancel_event)
             bbox = np.asarray(detections[face_index, 0:4], dtype=np.float32)
@@ -993,7 +1267,7 @@ class InsightFaceMixin(ABC):
         source_frame: Any,
         rec_image_size: int,
         cancel_event: threading.Event,
-    ) -> Tuple[int, Optional[_PendingInsightFaceRecognition], Optional[Exception]]:
+    ) -> tuple[int, _PendingInsightFaceRecognition | None, Exception | None]:
         try:
             return (
                 task_index,
@@ -1011,7 +1285,7 @@ class InsightFaceMixin(ABC):
             return task_index, None, exc
 
     def _submit_face_task(self, image: np.ndarray) -> _FaceInferenceTask:
-        future: Future[List[RepresentResult]] = Future()
+        future: Future[list[RepresentResult]] = Future()
         task = _FaceInferenceTask(payload=image, future=future, created_at=time.time())
         if self._stopping:
             future.set_exception(RuntimeError("模型服务已关闭"))
@@ -1040,7 +1314,7 @@ class InsightFaceMixin(ABC):
         self._set_face_task_exception(task, exc)
         return True
 
-    def _wait_face_task(self, task: _FaceInferenceTask) -> List[RepresentResult]:
+    def _wait_face_task(self, task: _FaceInferenceTask) -> list[RepresentResult]:
         if task.future.done():
             return task.future.result()
 
@@ -1066,7 +1340,7 @@ class InsightFaceMixin(ABC):
                 LOG.warning("Face task cancellation completed with error: %s", cancel_exc)
             raise RuntimeError(f"推理任务执行超时（>{self._execution_timeout_seconds}s）") from exc
 
-    async def _await_face_task(self, task: _FaceInferenceTask) -> List[RepresentResult]:
+    async def _await_face_task(self, task: _FaceInferenceTask) -> list[RepresentResult]:
         if task.future.done():
             return task.future.result()
 
@@ -1087,7 +1361,7 @@ class InsightFaceMixin(ABC):
                 asyncio.shield(wrapped),
                 timeout=self._execution_timeout_seconds,
             )
-        except asyncio.TimeoutError as exc:
+        except TimeoutError as exc:
             task.cancel_requested.set()
             try:
                 await wrapped
@@ -1103,7 +1377,7 @@ class InsightFaceMixin(ABC):
             raise RuntimeError("InsightFace queue loop is not initialized.")
         return loop
 
-    def _require_face_queue(self) -> asyncio.Queue[Optional[_FaceInferenceTask]]:
+    def _require_face_queue(self) -> asyncio.Queue[_FaceInferenceTask | None]:
         task_queue = self._face_task_queue
         if task_queue is None:
             raise RuntimeError("InsightFace batch queue is not initialized.")
@@ -1150,7 +1424,7 @@ class InsightFaceMixin(ABC):
     async def _collect_face_task_batch(
         self,
         first_task: _FaceInferenceTask,
-    ) -> Tuple[List[_FaceInferenceTask], bool]:
+    ) -> tuple[list[_FaceInferenceTask], bool]:
         batch = [first_task]
         if self._face_batch_size <= 1:
             return batch, False
@@ -1164,7 +1438,7 @@ class InsightFaceMixin(ABC):
                 break
             try:
                 queued = await asyncio.wait_for(task_queue.get(), timeout=remaining)
-            except asyncio.TimeoutError:
+            except TimeoutError:
                 break
             if queued is None:
                 task_queue.task_done()
@@ -1214,8 +1488,8 @@ class InsightFaceMixin(ABC):
             return
         self._start_face_batch_service()
 
-    def _stop_face_batch_service(self) -> List[_FaceInferenceTask]:
-        pending: List[_FaceInferenceTask] = []
+    def _stop_face_batch_service(self) -> list[_FaceInferenceTask]:
+        pending: list[_FaceInferenceTask] = []
         with self._face_worker_lock:
             loop = self._face_dispatch_loop
             if loop is not None:
@@ -1248,8 +1522,8 @@ class InsightFaceMixin(ABC):
             self._face_loop_ready.clear()
         return pending
 
-    async def _shutdown_face_queue_async(self) -> List[_FaceInferenceTask]:
-        pending: List[_FaceInferenceTask] = []
+    async def _shutdown_face_queue_async(self) -> list[_FaceInferenceTask]:
+        pending: list[_FaceInferenceTask] = []
         task_queue = self._face_task_queue
         if task_queue is None:
             return pending
@@ -1267,8 +1541,8 @@ class InsightFaceMixin(ABC):
 
     def _infer_face_batch(
         self,
-        tasks: List[_FaceInferenceTask],
-    ) -> List[Tuple[Optional[List[RepresentResult]], Optional[Exception]]]:
+        tasks: list[_FaceInferenceTask],
+    ) -> list[tuple[list[RepresentResult] | None, Exception | None]]:
         if self._face_engine is None:
             raise RuntimeError("Face model is not loaded.")
 
@@ -1277,13 +1551,13 @@ class InsightFaceMixin(ABC):
         if det_model is None or rec_model is None:
             raise RuntimeError("InsightFace detection/recognition model not found.")
 
-        outcomes: List[Tuple[Optional[List[RepresentResult]], Optional[Exception]]] = [
+        outcomes: list[tuple[list[RepresentResult] | None, Exception | None]] = [
             (None, None) for _ in tasks
         ]
         rec_image_size = int(rec_model.input_size[0])
-        recognition_job_task_indices: List[int] = []
-        recognition_jobs: List[
-            Callable[[], Tuple[int, Optional[_PendingInsightFaceRecognition], Optional[Exception]]]
+        recognition_job_task_indices: list[int] = []
+        recognition_jobs: list[
+            Callable[[], tuple[int, _PendingInsightFaceRecognition | None, Exception | None]]
         ] = []
         for task_index, task in enumerate(tasks):
             if task.cancel_requested.is_set():
@@ -1329,9 +1603,9 @@ class InsightFaceMixin(ABC):
                 )
             )
 
-        recognition_items_by_task: Dict[int, _PendingInsightFaceRecognition] = {}
+        recognition_items_by_task: dict[int, _PendingInsightFaceRecognition] = {}
         for task_index, item, exc in cast(
-            List[Tuple[int, Optional[_PendingInsightFaceRecognition], Optional[Exception]]],
+            list[tuple[int, _PendingInsightFaceRecognition | None, Exception | None]],
             self._run_face_preprocess_stage(recognition_jobs),
         ):
             if exc is not None:
@@ -1340,8 +1614,8 @@ class InsightFaceMixin(ABC):
             if item is not None:
                 recognition_items_by_task[task_index] = item
 
-        all_aligned_faces: List[np.ndarray] = []
-        recognition_spans: List[Tuple[int, List[Tuple[np.ndarray, float]], int, int]] = []
+        all_aligned_faces: list[np.ndarray] = []
+        recognition_spans: list[tuple[int, list[tuple[np.ndarray, float]], int, int]] = []
         for task_index in recognition_job_task_indices:
             item = recognition_items_by_task.get(task_index)
             if item is None:
@@ -1376,7 +1650,7 @@ class InsightFaceMixin(ABC):
                     ),
                 )
                 continue
-            results: List[RepresentResult] = []
+            results: list[RepresentResult] = []
             for index, (bbox, det_score) in enumerate(face_meta):
                 if task.cancel_requested.is_set():
                     outcomes[task_index] = (None, _InferenceCancelled("Face task cancelled"))
@@ -1408,11 +1682,11 @@ class InsightFaceMixin(ABC):
                 outcomes[task_index] = (results, None)
         return outcomes
 
-    def _handle_face_task_batch(self, tasks: List[_FaceInferenceTask]) -> None:
+    def _handle_face_task_batch(self, tasks: list[_FaceInferenceTask]) -> None:
         if not tasks:
             return
 
-        active_tasks: List[_FaceInferenceTask] = []
+        active_tasks: list[_FaceInferenceTask] = []
         for task in tasks:
             if task.cancel_requested.is_set():
                 if not task.future.done():
@@ -1427,7 +1701,7 @@ class InsightFaceMixin(ABC):
 
         try:
             outcomes = self._infer_face_batch(active_tasks)
-            for task, (result, exc) in zip(active_tasks, outcomes):
+            for task, (result, exc) in zip(active_tasks, outcomes, strict=True):
                 if exc is not None:
                     self._set_face_task_exception(task, exc)
                 else:
@@ -1440,7 +1714,7 @@ class InsightFaceMixin(ABC):
                 else:
                     self._set_face_task_exception(task, exc)
 
-    def get_face_representation(self, image: np.ndarray) -> List[RepresentResult]:
+    def get_face_representation(self, image: np.ndarray) -> list[RepresentResult]:
         with self._non_text_request_scope(
             family="face",
             label="InsightFace",
@@ -1450,7 +1724,7 @@ class InsightFaceMixin(ABC):
             task = self._submit_face_task(_as_contiguous_bgr_uint8(image, context="InsightFace"))
             return self._wait_face_task(task)
 
-    async def get_face_representation_async(self, image: np.ndarray) -> List[RepresentResult]:
+    async def get_face_representation_async(self, image: np.ndarray) -> list[RepresentResult]:
         async with self._non_text_request_scope_async(
             family="face",
             label="InsightFace",
