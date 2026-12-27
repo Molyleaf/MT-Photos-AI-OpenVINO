@@ -1,4 +1,4 @@
-"""当前服务入口与模型运行时共享的 Pydantic 模型。"""
+"""MT-Photos 客户端契约对应的全部 Pydantic Schema。"""
 
 from __future__ import annotations
 
@@ -39,3 +39,7 @@ class RepresentResult(BaseModel):
 
 class RestartResponse(BaseModel):
     result: str
+
+
+class TextClipRequest(BaseModel):
+    text: str

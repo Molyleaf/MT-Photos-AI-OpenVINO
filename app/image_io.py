@@ -10,6 +10,19 @@ from fastapi import UploadFile
 MAX_IMAGE_SIDE = 10000
 
 
+def as_contiguous_bgr_uint8(image: object, context: str) -> np.ndarray:
+    image_array = np.asarray(image)
+    if image_array.ndim != 3 or image_array.shape[2] != 3:
+        raise ValueError(
+            f"{context} expects BGR image with shape (H, W, 3), got {image_array.shape}"
+        )
+    if image_array.dtype != np.uint8:
+        image_array = image_array.astype(np.uint8, copy=False)
+    if image_array.flags.c_contiguous:
+        return image_array
+    return np.ascontiguousarray(image_array)
+
+
 def decode_first_gif_frame(contents: bytes) -> tuple[np.ndarray | None, str | None]:
     buffer = np.frombuffer(contents, np.uint8)
     errors: list[str] = []

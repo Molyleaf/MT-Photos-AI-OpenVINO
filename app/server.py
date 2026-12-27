@@ -2,69 +2,54 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import sys
 from contextlib import asynccontextmanager
+from pathlib import Path
 
-import httpx
 from fastapi import Depends, FastAPI, File, HTTPException, Request, UploadFile, status
 from fastapi.responses import HTMLResponse
 from fastapi.security import APIKeyHeader
 
-from bootstrap import (
+from app import __version__
+from app.config import (
+    INSIGHTFACE_MODEL_NAME,
     LOG_NAMESPACE,
-    configure_application_logging,
-    configure_runtime_environment,
-    configure_standalone_logging,
+    configure_logging,
     load_server_settings,
-    startup_self_check_dri,
 )
-from image_io import read_image_from_upload
-from models.constants import MODEL_NAME
-from models.schemas import (
-    CheckResponse,
-    RestartResponse,
-)
-from non_text_process import NonTextProcessManager
-from text_clip_proxy import TextClipProxyClient
+from app.engine import ResidentAIEngine
+from app.image_io import read_image_from_upload
+from app.schemas import CheckResponse, RestartResponse, TextClipRequest
 
-configure_runtime_environment()
-configure_application_logging()
+configure_logging()
 
 LOGGER = logging.getLogger(f"{LOG_NAMESPACE}.server")
 API_KEY_NAME = "api-key"
 api_key_header = APIKeyHeader(name=API_KEY_NAME, auto_error=False)
 
-STATUS_PAGE_HTML = """<!DOCTYPE html>
-<html lang="en">
+STATUS_PAGE_HTML = f"""<!DOCTYPE html>
+<html lang="zh-CN">
 <head>
     <meta charset="UTF-8">
-    <title>MT Photos AI Server</title>
-    <style>p{text-align: center;}</style>
+    <title>MT Photos AI Server v{__version__}</title>
+    <style>p{{text-align: center;}}</style>
 </head>
 <body>
-<p style="font-weight: 600;">MT Photos智能识别服务 (OpenVINO)</p>
-<p>服务状态： 运行中</p>
-<p>使用方法： <a href="https://mtmt.tech/docs/advanced/ocr_api">https://mtmt.tech/docs/advanced/ocr_api</a></p>
+<p style="font-weight: 600;">MT Photos 智能识别服务 v{__version__} (OpenVINO 纯 CPU 常驻高并发单容器版)</p>
+<p>服务状态：运行中（EmbeddingGemma 2 + RapidOCR + InsightFace 全模型常驻并行推理）</p>
+<p>使用方法：<a href="https://mtmt.tech/docs/advanced/ocr_api">https://mtmt.tech/docs/advanced/ocr_api</a></p>
 <p>作者：https://github.com/Molyleaf/MT-Photos-AI-OpenVINO</p>
 </body>
 </html>"""
 
-models_instance: NonTextProcessManager | None = None
-text_clip_http_client: httpx.AsyncClient | None = None
+engine_instance: ResidentAIEngine | None = None
 
 
-def _build_text_clip_proxy_client() -> TextClipProxyClient:
-    return TextClipProxyClient(
-        load_server_settings().text_clip,
-        api_key_header_name=API_KEY_NAME,
-        http_client=text_clip_http_client,
-    )
-
-
-async def get_api_key(api_key_header: str | None = Depends(api_key_header)) -> None:
+async def get_api_key(api_key_value: str | None = Depends(api_key_header)) -> None:
     api_auth_key = load_server_settings().api_auth_key
     if not api_auth_key or api_auth_key == "no-key":
         return
-    if api_key_header != api_auth_key:
+    if api_key_value != api_auth_key:
         LOGGER.warning("拒绝了无效的 API 密钥。")
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
@@ -72,52 +57,38 @@ async def get_api_key(api_key_header: str | None = Depends(api_key_header)) -> N
         )
 
 
-def _require_models_instance() -> NonTextProcessManager:
-    if models_instance is None:
+def _require_engine() -> ResidentAIEngine:
+    if engine_instance is None:
         raise HTTPException(status_code=503, detail="模型实例尚未初始化")
-    return models_instance
-
-
-def _mark_request_activity(models: NonTextProcessManager) -> None:
-    models.mark_request_activity()
+    return engine_instance
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     del app
-    global models_instance, text_clip_http_client
-    configure_runtime_environment()
-    configure_application_logging()
-    startup_self_check_dri(LOGGER)
-    settings = load_server_settings()
+    global engine_instance
+    configure_logging()
     LOGGER.info(
-        "应用启动：初始化非文本子进程管理器；非文本模型在独立子进程中按首次请求懒加载。Text-CLIP 代理上游=%s",
-        settings.text_clip.server_url,
+        "应用启动 v%s：加载并预热常驻并行引擎（EmbeddingGemma 2 + RapidOCR + InsightFace）。",
+        __version__,
     )
-    http_client = httpx.AsyncClient(
-        limits=httpx.Limits(max_connections=32, max_keepalive_connections=16),
-    )
-    text_clip_http_client = http_client
-    instance = NonTextProcessManager()
-    models_instance = instance
+    instance = ResidentAIEngine()
+    await instance.startup()
+    engine_instance = instance
     try:
         yield
     finally:
-        LOGGER.info("应用关闭：正在释放所有模型。")
-        instance_to_release = models_instance
-        models_instance = None
-        client_to_close = text_clip_http_client
-        text_clip_http_client = None
-        if client_to_close is not None:
-            await client_to_close.aclose()
-        if instance_to_release is not None:
-            await asyncio.to_thread(instance_to_release.release_all_models)
+        LOGGER.info("应用关闭：正在停止并行引擎并释放常驻模型。")
+        to_close = engine_instance
+        engine_instance = None
+        if to_close is not None:
+            await to_close.shutdown()
 
 
 app = FastAPI(
     title="MT-Photos AI 统一服务",
-    description="一个基于 OpenVINO 加速的、用于照片分析的高性能统一AI服务。\n https://github.com/Molyleaf/MT-Photos-AI-OpenVINO",
-    version="2.3.0",
+    description="单容器纯 CPU 常驻内存高并发 AI 服务（EmbeddingGemma 2 + RapidOCR + InsightFace）。",
+    version=__version__,
     lifespan=lifespan,
 )
 
@@ -141,103 +112,86 @@ async def check_service():
 @app.post("/restartV2", response_model=RestartResponse, dependencies=[Depends(get_api_key)])
 @app.post("/restartv2", response_model=RestartResponse, dependencies=[Depends(get_api_key)])
 async def restart_non_text_models(request: Request):
-    LOGGER.info("收到 %s 请求，正在同步释放当前非文本子进程。", request.url.path)
-    if models_instance is not None:
-        await asyncio.to_thread(models_instance.release_models_for_restart)
+    LOGGER.info("收到 %s 请求：常驻高性能模式仅执行轻量 GC，保持全部模型热态。", request.url.path)
+    if engine_instance is not None:
+        await asyncio.to_thread(engine_instance.release_models_for_restart)
     return {"result": "pass"}
 
 
 @app.post("/clip/txt", dependencies=[Depends(get_api_key)])
-async def clip_text_proxy_endpoint(request: Request):
-    request_body = await request.body()
-    content_type = request.headers.get("content-type")
+async def clip_text_endpoint(request: TextClipRequest):
+    engine = _require_engine()
     try:
-        proxy_client = _build_text_clip_proxy_client()
-        return await proxy_client.forward_request_async(
-            request_body,
-            content_type=content_type,
-        )
+        embedding = await engine.get_text_embedding_async(request.text)
+        return {"result": [f"{value:.16f}" for value in embedding]}
     except Exception as exc:
-        LOGGER.error(
-            "转发 Text-CLIP 请求失败: bytes=%s content_type=%s 错误: %s",
-            len(request_body),
-            content_type or "application/json; charset=utf-8",
-            exc,
-            exc_info=True,
-        )
+        LOGGER.error("处理文本向量请求失败: '%s...', 错误: %s", request.text[:50], exc, exc_info=True)
+        return {"result": [], "msg": str(exc)}
+
+
+@app.post("/clip/img", dependencies=[Depends(get_api_key)])
+async def clip_image_endpoint(file: UploadFile = File(...)):
+    engine = _require_engine()
+    image, error_msg = await read_image_from_upload(file, logger=LOGGER)
+    if image is None:
+        return {"result": [], "msg": error_msg}
+    try:
+        embedding = await engine.get_image_embedding_async(image)
+        return {"result": [f"{value:.16f}" for value in embedding]}
+    except Exception as exc:
+        LOGGER.error("处理图像向量请求失败: %s, 错误: %s", file.filename, exc, exc_info=True)
         return {"result": [], "msg": str(exc)}
 
 
 @app.post("/ocr", dependencies=[Depends(get_api_key)])
 async def ocr_endpoint(file: UploadFile = File(...)):
-    models = _require_models_instance()
-
-    _mark_request_activity(models)
+    engine = _require_engine()
     image, error_msg = await read_image_from_upload(file, logger=LOGGER)
     if image is None:
         return {"result": [], "msg": error_msg}
-
     try:
-        ocr_results_obj = await models.get_ocr_results_async(image)
-        return {"result": ocr_results_obj.model_dump()}
-    except Exception as e:
-        LOGGER.error("处理 OCR 请求失败: %s, 错误: %s", file.filename, e, exc_info=True)
-        return {"result": [], "msg": str(e)}
-
-
-@app.post("/clip/img", dependencies=[Depends(get_api_key)])
-async def clip_image_endpoint(file: UploadFile = File(...)):
-    models = _require_models_instance()
-
-    _mark_request_activity(models)
-    LOGGER.debug("开始处理 CLIP 图像请求: %s", file.filename)
-
-    image, error_msg = await read_image_from_upload(file, logger=LOGGER)
-    if image is None:
-        return {"result": [], "msg": error_msg}
-
-    try:
-        embedding = await models.get_image_embedding_async(image)
-        result_strings = [f"{f:.16f}" for f in embedding]
-        return {"result": result_strings}
-    except Exception as e:
-        LOGGER.error("处理 CLIP 请求失败: %s, 错误: %s", file.filename, e, exc_info=True)
-        return {"result": [], "msg": str(e)}
+        ocr_results = await engine.get_ocr_results_async(image)
+        return {"result": ocr_results.model_dump()}
+    except Exception as exc:
+        LOGGER.error("处理 OCR 请求失败: %s, 错误: %s", file.filename, exc, exc_info=True)
+        return {"result": [], "msg": str(exc)}
 
 
 @app.post("/represent", dependencies=[Depends(get_api_key)])
 async def represent_endpoint(file: UploadFile = File(...)):
-    models = _require_models_instance()
-
-    _mark_request_activity(models)
+    engine = _require_engine()
     image, error_msg = await read_image_from_upload(file, logger=LOGGER)
     if image is None:
         return {"result": [], "msg": error_msg}
-
     try:
-        face_results_list = await models.get_face_representation_async(image)
-        results_dict = [r.model_dump() for r in face_results_list]
+        face_results = await engine.get_face_representation_async(image)
         return {
             "detector_backend": "insightface",
-            "recognition_model": MODEL_NAME,
-            "result": results_dict,
+            "recognition_model": INSIGHTFACE_MODEL_NAME,
+            "result": [item.model_dump() for item in face_results],
         }
-    except Exception as e:
-        LOGGER.error("处理人脸识别请求失败: %s, 错误: %s", file.filename, e, exc_info=True)
-        if "set enforce_detection" in str(e) or "Face could not be detected" in str(e):
+    except Exception as exc:
+        LOGGER.error("处理人脸识别请求失败: %s, 错误: %s", file.filename, exc, exc_info=True)
+        if "set enforce_detection" in str(exc) or "Face could not be detected" in str(exc):
             return {"result": []}
-
-        return {"result": [], "msg": str(e)}
+        return {"result": [], "msg": str(exc)}
 
 
 if __name__ == "__main__":
+    # Guard against `python app/server.py` putting `app/` on sys.path[0] and shadowing
+    # third-party `rapidocr` / `insightface`.
+    repo_root = str(Path(__file__).resolve().parent.parent)
+    app_dir = str(Path(__file__).resolve().parent)
+    sys.path = [p for p in sys.path if Path(p).resolve() != Path(app_dir).resolve()]
+    if repo_root not in sys.path:
+        sys.path.insert(0, repo_root)
+
     import uvicorn
 
-    configure_standalone_logging()
+    configure_logging()
     settings = load_server_settings()
-
     uvicorn.run(
-        "server:app",
+        "app.server:app",
         host="0.0.0.0",
         port=settings.port,
         reload=False,
