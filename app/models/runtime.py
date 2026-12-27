@@ -1,12 +1,19 @@
+from __future__ import annotations
+
 import asyncio
 import gc
 import os
 import threading
 import time
-from concurrent.futures import Future, ThreadPoolExecutor, TimeoutError as FutureTimeoutError
+from collections.abc import AsyncIterator, Callable, Iterator
+from concurrent.futures import Future, ThreadPoolExecutor
+from concurrent.futures import TimeoutError as FutureTimeoutError
 from contextlib import asynccontextmanager, contextmanager
 from pathlib import Path
-from typing import Any, AsyncIterator, Callable, Dict, Iterator, List, Optional
+from typing import Any
+
+os.environ.setdefault("NO_ALBUMENTATIONS_UPDATE", "1")
+os.environ.setdefault("OPENVINO_TELEMETRY_OPTOUT", "1")
 
 import openvino as ov
 from transitions import Machine
@@ -52,7 +59,7 @@ class _NonTextFamilyStateMachine:
     def __init__(
         self,
         *,
-        unload_callback: Callable[[NonTextFamily], List[str]],
+        unload_callback: Callable[[NonTextFamily], list[str]],
         is_stopping: Callable[[], bool],
     ) -> None:
         self._unload_callback = unload_callback
@@ -74,7 +81,7 @@ class _NonTextFamilyStateMachine:
         self._machine.add_transition("activate_vision", ["idle", "switching", "vision"], "vision")
         self._machine.add_transition("activate_ocr", ["idle", "switching", "ocr"], "ocr")
         self._machine.add_transition("activate_face", ["idle", "switching", "face"], "face")
-        self._inflight: Dict[NonTextFamily, int] = {
+        self._inflight: dict[NonTextFamily, int] = {
             "vision": 0,
             "ocr": 0,
             "face": 0,
@@ -84,7 +91,7 @@ class _NonTextFamilyStateMachine:
         if self._is_stopping():
             raise RuntimeError("模型服务已关闭")
 
-    def _active_family_locked(self) -> Optional[NonTextFamily]:
+    def _active_family_locked(self) -> NonTextFamily | None:
         if self._model.state in {"idle", "switching"}:
             return None
         return self._model.state  # type: ignore[return-value]
@@ -100,10 +107,10 @@ class _NonTextFamilyStateMachine:
     def acquire(
         self,
         family: NonTextFamily,
-        abort_event: Optional[threading.Event] = None,
+        abort_event: threading.Event | None = None,
     ) -> bool:
         while True:
-            previous_family: Optional[NonTextFamily]
+            previous_family: NonTextFamily | None
             with self._condition:
                 while self._model.state == "switching":
                     if abort_event is not None and abort_event.is_set():
@@ -126,8 +133,8 @@ class _NonTextFamilyStateMachine:
 
                 self._model.begin_switch()
 
-            switch_exc: Optional[Exception] = None
-            unloaded_families: List[str] = []
+            switch_exc: Exception | None = None
+            unloaded_families: list[str] = []
             try:
                 unloaded_families = self._unload_callback(family)
             except Exception as exc:
@@ -189,7 +196,7 @@ class AIModels(ClipImageMixin, RapidOCRMixin, InsightFaceMixin):
     a dedicated batch queue after standardized preprocessing, while runtime
     model families still lazy-load and switch synchronously inside that worker.
     """
-    ov_cache_dir: Optional[Path]
+    ov_cache_dir: Path | None
 
     def _compile_clip_model(
         self,
@@ -347,25 +354,25 @@ class AIModels(ClipImageMixin, RapidOCRMixin, InsightFaceMixin):
             lock.release()
 
     def _initialize_clip_image_state(self) -> None:
-        self._clip_vision_model: Optional[ov.CompiledModel] = None
-        self._clip_vision_ppp: Optional[_OpenVinoPreprocessRunner] = None
-        self._clip_vision_request: Optional[ov.InferRequest] = None
+        self._clip_vision_model: ov.CompiledModel | None = None
+        self._clip_vision_ppp: _OpenVinoPreprocessRunner | None = None
+        self._clip_vision_request: ov.InferRequest | None = None
         self._clip_image_batch_size = self._clip_image_settings.batch_size
         self._clip_image_batch_wait_seconds = self._clip_image_settings.batch_wait_seconds
-        self._clip_image_dispatch_loop: Optional[asyncio.AbstractEventLoop] = None
-        self._clip_image_queue: Optional[asyncio.Queue[Optional[_ClipImageTask]]] = None
+        self._clip_image_dispatch_loop: asyncio.AbstractEventLoop | None = None
+        self._clip_image_queue: asyncio.Queue[_ClipImageTask | None] | None = None
         self._clip_image_loop_ready = threading.Event()
-        self._clip_image_worker: Optional[threading.Thread] = None
+        self._clip_image_worker: threading.Thread | None = None
 
     def _initialize_non_text_model_state(self) -> None:
         self._rapidocr_engine = None
-        self._rapidocr_runtime_cfg: Optional[Dict[str, Any]] = None
+        self._rapidocr_runtime_cfg: dict[str, Any] | None = None
         self._face_engine = None
-        self._face_dispatch_loop: Optional[asyncio.AbstractEventLoop] = None
+        self._face_dispatch_loop: asyncio.AbstractEventLoop | None = None
         self._face_task_queue = None
         self._face_loop_ready = threading.Event()
-        self._face_worker: Optional[threading.Thread] = None
-        self._face_preprocess_device: Optional[str] = None
+        self._face_worker: threading.Thread | None = None
+        self._face_preprocess_device: str | None = None
 
     def _initialize_execution_controls(self) -> None:
         self._execution_settings = load_execution_control_settings()
@@ -418,9 +425,9 @@ class AIModels(ClipImageMixin, RapidOCRMixin, InsightFaceMixin):
         self._last_request_activity_monotonic = time.monotonic()
         self._idle_release_stop = threading.Event()
         self._idle_release_wakeup = threading.Event()
-        self._idle_release_thread: Optional[threading.Thread] = None
+        self._idle_release_thread: threading.Thread | None = None
         self._background_prewarm_cancel = threading.Event()
-        self._background_prewarm_thread: Optional[threading.Thread] = None
+        self._background_prewarm_thread: threading.Thread | None = None
 
     def _initialize_non_text_family_state(self) -> None:
         self._non_text_state = _NonTextFamilyStateMachine(
@@ -503,8 +510,8 @@ class AIModels(ClipImageMixin, RapidOCRMixin, InsightFaceMixin):
             return
         self._start_clip_image_worker()
 
-    def _stop_clip_image_worker(self) -> List[_ClipImageTask]:
-        pending_tasks: List[_ClipImageTask] = []
+    def _stop_clip_image_worker(self) -> list[_ClipImageTask]:
+        pending_tasks: list[_ClipImageTask] = []
         join_timeout_seconds = max(2.0, float(self._execution_timeout_seconds))
         with self._clip_image_worker_lock:
             clip_queue_loop = self._clip_image_dispatch_loop
@@ -642,7 +649,7 @@ class AIModels(ClipImageMixin, RapidOCRMixin, InsightFaceMixin):
                 with self._request_activity_lock:
                     self._last_request_activity_monotonic = time.monotonic()
 
-    def _join_idle_release_thread(self, timeout_seconds: Optional[float]) -> None:
+    def _join_idle_release_thread(self, timeout_seconds: float | None) -> None:
         thread = self._idle_release_thread
         if thread is None or thread is threading.current_thread():
             return
@@ -699,7 +706,7 @@ class AIModels(ClipImageMixin, RapidOCRMixin, InsightFaceMixin):
         finally:
             self._release_non_text_family_lease("ocr")
 
-    def _init_clip_remote_context(self) -> Optional[Any]:
+    def _init_clip_remote_context(self) -> Any | None:
         core = getattr(self, "core", None)
         if core is None:
             raise RuntimeError("OpenVINO runtime is not initialized.")
@@ -726,13 +733,13 @@ class AIModels(ClipImageMixin, RapidOCRMixin, InsightFaceMixin):
             )
 
         explicit_gpu_devices = _extract_explicit_gpu_devices(clip_device)
-        context_candidates: List[str] = []
+        context_candidates: list[str] = []
         for candidate in [*explicit_gpu_devices, "GPU", *gpu_devices]:
             if candidate not in context_candidates:
                 context_candidates.append(candidate)
 
-        attempt_errors: List[str] = []
-        last_exc: Optional[Exception] = None
+        attempt_errors: list[str] = []
+        last_exc: Exception | None = None
 
         for candidate in context_candidates:
             try:
@@ -869,14 +876,14 @@ class AIModels(ClipImageMixin, RapidOCRMixin, InsightFaceMixin):
                 asyncio.wrap_future(task.future),
                 timeout=self._execution_timeout_seconds,
             )
-        except asyncio.TimeoutError as exc:
+        except TimeoutError as exc:
             raise RuntimeError(f"推理任务执行超时（>{self._execution_timeout_seconds}s）") from exc
 
-    def _safe_set_result(self, future: Future, value: Any) -> None:
+    def _safe_set_result(self, future: Future[Any], value: Any) -> None:
         if not future.done():
             future.set_result(value)
 
-    def _safe_set_exception(self, future: Future, exc: Exception) -> None:
+    def _safe_set_exception(self, future: Future[Any], exc: Exception) -> None:
         if not future.done():
             future.set_exception(exc)
 
@@ -924,8 +931,8 @@ class AIModels(ClipImageMixin, RapidOCRMixin, InsightFaceMixin):
         finally:
             await lease.release_async()
 
-    def _get_loaded_runtime_families_locked(self) -> List[NonTextFamily]:
-        loaded: List[NonTextFamily] = []
+    def _get_loaded_runtime_families_locked(self) -> list[NonTextFamily]:
+        loaded: list[NonTextFamily] = []
         if (
             self._clip_vision_model is not None
             or self._clip_vision_request is not None
@@ -943,11 +950,11 @@ class AIModels(ClipImageMixin, RapidOCRMixin, InsightFaceMixin):
             loaded.append("face")
         return loaded
 
-    def get_loaded_runtime_families(self) -> List[NonTextFamily]:
+    def get_loaded_runtime_families(self) -> list[NonTextFamily]:
         with self._clip_vision_load_lock, self._rapidocr_load_lock, self._face_load_lock:
             return list(self._get_loaded_runtime_families_locked())
 
-    def _join_background_prewarm_thread(self, timeout_seconds: Optional[float]) -> None:
+    def _join_background_prewarm_thread(self, timeout_seconds: float | None) -> None:
         thread = self._background_prewarm_thread
         if thread is None or thread is threading.current_thread():
             return
@@ -963,7 +970,7 @@ class AIModels(ClipImageMixin, RapidOCRMixin, InsightFaceMixin):
     def _acquire_non_text_family_lease(
         self,
         family: NonTextFamily,
-        abort_event: Optional[threading.Event] = None,
+        abort_event: threading.Event | None = None,
     ) -> bool:
         return self._non_text_state.acquire(family, abort_event=abort_event)
 
@@ -975,9 +982,9 @@ class AIModels(ClipImageMixin, RapidOCRMixin, InsightFaceMixin):
 
     def _unload_non_text_models_locked(
         self,
-        keep_family: Optional[str] = None,
-    ) -> List[str]:
-        unloaded: List[str] = []
+        keep_family: str | None = None,
+    ) -> list[str]:
+        unloaded: list[str] = []
         if keep_family != "vision" and (
             self._clip_vision_model is not None
             or self._clip_vision_request is not None
@@ -1000,8 +1007,8 @@ class AIModels(ClipImageMixin, RapidOCRMixin, InsightFaceMixin):
 
     def _unload_non_text_models(
         self,
-        keep_family: Optional[str] = None,
-    ) -> List[str]:
+        keep_family: str | None = None,
+    ) -> list[str]:
         released_openvino_runtime = False
         with self._clip_vision_load_lock, self._rapidocr_load_lock, self._face_load_lock:
             unloaded = self._unload_non_text_models_locked(keep_family=keep_family)
@@ -1067,7 +1074,7 @@ class AIModels(ClipImageMixin, RapidOCRMixin, InsightFaceMixin):
 
     def _release_openvino_runtime_if_unused_locked(
         self,
-        keep_family: Optional[str],
+        keep_family: str | None,
     ) -> bool:
         if keep_family in {"vision", "face"}:
             return False
@@ -1142,8 +1149,8 @@ class AIModels(ClipImageMixin, RapidOCRMixin, InsightFaceMixin):
         device_name: str,
         output_height: int,
         output_width: int,
-        mean_values: List[float],
-        std_values: List[float],
+        mean_values: list[float],
+        std_values: list[float],
     ) -> _OpenVinoPreprocessRunner:
         core = self._ensure_openvino_runtime()
         parameter = ov.opset13.parameter(
@@ -1207,7 +1214,7 @@ class AIModels(ClipImageMixin, RapidOCRMixin, InsightFaceMixin):
 
     async def _await_with_timeout_and_cooperative_cancel(
         self,
-        awaitable: "asyncio.Future[Any] | asyncio.Task[Any]",
+        awaitable: asyncio.Future[Any] | asyncio.Task[Any],
         *,
         cancel_event: threading.Event,
         timeout_seconds: float,
@@ -1218,7 +1225,7 @@ class AIModels(ClipImageMixin, RapidOCRMixin, InsightFaceMixin):
                 asyncio.shield(awaitable),
                 timeout=timeout_seconds,
             )
-        except asyncio.TimeoutError as exc:
+        except TimeoutError as exc:
             cancel_event.set()
             try:
                 await awaitable
@@ -1248,8 +1255,8 @@ class AIModels(ClipImageMixin, RapidOCRMixin, InsightFaceMixin):
             return
         raise RuntimeError(f"{label} 推理任务排队超时（>{self._queue_timeout_seconds}s）")
 
-    async def _shutdown_clip_image_queue_async(self) -> List[_ClipImageTask]:
-        pending: List[_ClipImageTask] = []
+    async def _shutdown_clip_image_queue_async(self) -> list[_ClipImageTask]:
+        pending: list[_ClipImageTask] = []
         queue = self._clip_image_queue
         if queue is None:
             return pending

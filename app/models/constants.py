@@ -1,8 +1,13 @@
+from __future__ import annotations
+
 import logging
 import os
 from pathlib import Path
 
 import numpy as np
+
+os.environ.setdefault("NO_ALBUMENTATIONS_UPDATE", "1")
+os.environ.setdefault("OPENVINO_TELEMETRY_OPTOUT", "1")
 
 _PACKAGE_DIR = Path(__file__).resolve().parent
 _APP_DIR = _PACKAGE_DIR.parent
@@ -22,6 +27,9 @@ MAX_PENDING_IMAGE_REQUESTS = 10
 INSIGHTFACE_SINGLE_LANE = 1
 INSIGHTFACE_REQUEST_CAPACITY = 4
 INSIGHTFACE_PREPROCESS_WORKERS = 4
+DEFAULT_TASK_TIMEOUT_SECONDS = 10
+DEFAULT_MIN_EXEC_TIMEOUT_SECONDS = 30
+DEFAULT_MIN_WORKER_STARTUP_TIMEOUT_SECONDS = 30.0
 
 _CLIP_IMAGE_MEAN = np.array((0.48145466, 0.4578275, 0.40821073), dtype=np.float32)
 _CLIP_IMAGE_STD = np.array((0.26862954, 0.26130258, 0.27577711), dtype=np.float32)
@@ -29,12 +37,15 @@ _CLIP_IMAGE_STD = np.array((0.26862954, 0.26130258, 0.27577711), dtype=np.float3
 QUEUE_MAX_SIZE = int(
     os.environ.get("INFERENCE_QUEUE_MAX_SIZE", str(MAX_PENDING_IMAGE_REQUESTS))
 )
-TASK_TIMEOUT_SECONDS = int(os.environ.get("INFERENCE_TASK_TIMEOUT", "10"))
+TASK_TIMEOUT_SECONDS = int(os.environ.get("INFERENCE_TASK_TIMEOUT", str(DEFAULT_TASK_TIMEOUT_SECONDS)))
 QUEUE_TIMEOUT_SECONDS = int(
     os.environ.get("INFERENCE_QUEUE_TIMEOUT", str(TASK_TIMEOUT_SECONDS))
 )
 EXEC_TIMEOUT_SECONDS = int(
-    os.environ.get("INFERENCE_EXEC_TIMEOUT", str(max(30, TASK_TIMEOUT_SECONDS)))
+    os.environ.get(
+        "INFERENCE_EXEC_TIMEOUT",
+        str(max(DEFAULT_MIN_EXEC_TIMEOUT_SECONDS, TASK_TIMEOUT_SECONDS)),
+    )
 )
 
 LOG = logging.getLogger("mt_photos_ai.models")

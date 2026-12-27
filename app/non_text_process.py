@@ -1,5 +1,6 @@
+from __future__ import annotations
+
 import asyncio
-from collections import deque
 import logging
 import multiprocessing as mp
 import os
@@ -7,8 +8,10 @@ import queue
 import threading
 import time
 import uuid
+from collections import deque
+from collections.abc import Callable
 from concurrent.futures import Future, ThreadPoolExecutor
-from typing import Any, Callable, Dict, Optional
+from typing import Any
 
 import numpy as np
 
@@ -17,7 +20,7 @@ from models.runtime_settings import load_execution_control_settings
 from models.schemas import OCRResult, RepresentResult
 
 LOG = logging.getLogger("mt_photos_ai.models")
-_NonTextFamily = str
+type _NonTextFamily = str
 
 
 def _serialize_worker_result(operation: str, result: Any) -> Any:
@@ -28,7 +31,7 @@ def _serialize_worker_result(operation: str, result: Any) -> Any:
     return list(result)
 
 
-def _format_memory_snapshot(snapshot: Dict[str, int]) -> str:
+def _format_memory_snapshot(snapshot: dict[str, int]) -> str:
     ordered_keys = [
         "VmRSS",
         "RssAnon",
@@ -60,13 +63,22 @@ def _non_text_worker_entry(request_queue: Any, response_queue: Any) -> None:
     # The parent process owns non-text lifecycle. The child only serves
     # requests and exits on every explicit release path so its anonymous memory
     # is reclaimed by process teardown.
+    os.environ.setdefault("NO_ALBUMENTATIONS_UPDATE", "1")
+    os.environ.setdefault("OPENVINO_TELEMETRY_OPTOUT", "1")
     os.environ["NON_TEXT_IDLE_RELEASE_SECONDS"] = "0"
     os.environ["OCR_PREWARM_ENABLED"] = "false"
 
+    try:
+        from bootstrap import configure_application_logging
+
+        configure_application_logging()
+    except Exception:
+        pass
+
     from models.runtime import AIModels
 
-    runtime: Optional[AIModels] = None
-    executor: Optional[ThreadPoolExecutor] = None
+    runtime: AIModels | None = None
+    executor: ThreadPoolExecutor | None = None
     try:
         runtime = AIModels()
         executor = ThreadPoolExecutor(
@@ -75,7 +87,7 @@ def _non_text_worker_entry(request_queue: Any, response_queue: Any) -> None:
         )
         response_queue.put({"kind": "ready", "pid": os.getpid()})
 
-        def handle_infer(message: Dict[str, Any]) -> None:
+        def handle_infer(message: dict[str, Any]) -> None:
             operation = str(message["operation"])
             request_id = str(message["request_id"])
             payload = message["payload"]
@@ -146,13 +158,14 @@ class NonTextProcessManager:
         self,
         *,
         mp_context: Any = None,
-        worker_target: Optional[Callable[[Any, Any], None]] = None,
+        worker_target: Callable[[Any, Any], None] | None = None,
     ) -> None:
         settings = load_execution_control_settings()
         self._queue_capacity = settings.queue_capacity
         self._queue_timeout_seconds = settings.queue_timeout_seconds
         self._execution_timeout_seconds = settings.execution_timeout_seconds
         self._ocr_execution_timeout_seconds = settings.ocr_execution_timeout_seconds
+        self._worker_startup_timeout_seconds = settings.worker_startup_timeout_seconds
         self._idle_release_timeout_seconds = settings.idle_release_timeout_seconds
 
         self._mp_context = mp_context or mp.get_context("spawn")
@@ -166,13 +179,13 @@ class NonTextProcessManager:
         self._worker_process: Any = None
         self._request_queue: Any = None
         self._response_queue: Any = None
-        self._response_thread: Optional[threading.Thread] = None
-        self._response_thread_stop: Optional[threading.Event] = None
-        self._worker_pid: Optional[int] = None
-        self._worker_family: Optional[_NonTextFamily] = None
+        self._response_thread: threading.Thread | None = None
+        self._response_thread_stop: threading.Event | None = None
+        self._worker_pid: int | None = None
+        self._worker_family: _NonTextFamily | None = None
 
-        self._pending: Dict[str, Future[Any]] = {}
-        self._active_family: Optional[_NonTextFamily] = None
+        self._pending: dict[str, Future[Any]] = {}
+        self._active_family: _NonTextFamily | None = None
         self._switching = False
         self._inflight = {
             "vision": 0,
@@ -186,15 +199,16 @@ class NonTextProcessManager:
         self._last_request_activity_monotonic = time.monotonic()
         self._idle_release_stop = threading.Event()
         self._idle_release_wakeup = threading.Event()
-        self._idle_release_thread: Optional[threading.Thread] = None
+        self._idle_release_thread: threading.Thread | None = None
 
         self._start_idle_release_monitor()
         LOG.info(
-            "Non-text runtime manager ready: queue=%s queue_timeout=%ss exec_timeout=%ss ocr_exec_timeout=%ss idle_release=%ss start_method=%s",
+            "Non-text runtime manager ready: queue=%s queue_timeout=%ss exec_timeout=%ss ocr_exec_timeout=%ss startup_timeout=%.1fs idle_release=%ss start_method=%s",
             self._queue_capacity,
             self._queue_timeout_seconds,
             self._execution_timeout_seconds,
             self._ocr_execution_timeout_seconds,
+            self._worker_startup_timeout_seconds,
             int(self._idle_release_timeout_seconds),
             self._mp_context.get_start_method(),
         )
@@ -257,7 +271,7 @@ class NonTextProcessManager:
                 with self._request_activity_lock:
                     self._last_request_activity_monotonic = time.monotonic()
 
-    def _join_idle_release_thread(self, timeout_seconds: Optional[float]) -> None:
+    def _join_idle_release_thread(self, timeout_seconds: float | None) -> None:
         thread = self._idle_release_thread
         if thread is None or thread is threading.current_thread():
             return
@@ -365,6 +379,17 @@ class NonTextProcessManager:
             except Exception:
                 pass
 
+    @staticmethod
+    def _terminate_process_hard(process: Any, *, terminate_timeout: float = 2.0) -> None:
+        if process is None:
+            return
+        if process.is_alive():
+            process.terminate()
+            process.join(timeout=terminate_timeout)
+        if process.is_alive() and hasattr(process, "kill"):
+            process.kill()
+            process.join(timeout=1.0)
+
     def _start_worker_locked(self, family: _NonTextFamily) -> None:
         if self._worker_process is not None and bool(self._worker_process.is_alive()):
             return
@@ -380,20 +405,39 @@ class NonTextProcessManager:
         )
         process.start()
 
-        startup_timeout = max(5.0, float(self._execution_timeout_seconds))
-        try:
-            startup_message = response_queue.get(timeout=startup_timeout)
-        except queue.Empty as exc:
-            process.terminate()
-            process.join(timeout=2.0)
+        startup_timeout = max(0.2, float(self._worker_startup_timeout_seconds))
+        deadline = time.monotonic() + startup_timeout
+        startup_message: dict[str, Any] | None = None
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0.0:
+                break
+            try:
+                startup_message = response_queue.get(timeout=min(0.2, remaining))
+                break
+            except queue.Empty:
+                if not process.is_alive():
+                    try:
+                        startup_message = response_queue.get_nowait()
+                    except queue.Empty:
+                        self._close_queue_handle(request_queue)
+                        self._close_queue_handle(response_queue)
+                        raise RuntimeError(
+                            f"Non-text worker exited unexpectedly during startup (exitcode={process.exitcode})."
+                        ) from None
+                    break
+
+        if startup_message is None:
+            self._terminate_process_hard(process, terminate_timeout=2.0)
             self._close_queue_handle(request_queue)
             self._close_queue_handle(response_queue)
             raise RuntimeError(
                 f"Non-text worker did not become ready within {startup_timeout:.1f}s."
-            ) from exc
+            )
 
         if str(startup_message.get("kind", "")) != "ready":
             process.join(timeout=2.0)
+            self._terminate_process_hard(process, terminate_timeout=1.0)
             self._close_queue_handle(request_queue)
             self._close_queue_handle(response_queue)
             error_text = str(startup_message.get("error", "Non-text worker startup failed."))
@@ -461,12 +505,10 @@ class NonTextProcessManager:
                 LOG.warning("Graceful non-text worker shutdown request failed: %s", exc)
             process.join(timeout=graceful_exit_timeout_seconds)
 
-        if process.is_alive():
-            process.terminate()
-            process.join(timeout=graceful_exit_timeout_seconds)
-        if process.is_alive() and hasattr(process, "kill"):
-            process.kill()
-            process.join(timeout=1.0)
+        self._terminate_process_hard(
+            process,
+            terminate_timeout=graceful_exit_timeout_seconds,
+        )
         if process.is_alive():
             LOG.warning(
                 "Non-text worker process did not exit cleanly: pid=%s reason=%s",
@@ -502,11 +544,11 @@ class NonTextProcessManager:
     def _acquire_family(
         self,
         family: _NonTextFamily,
-        abort_event: Optional[threading.Event] = None,
+        abort_event: threading.Event | None = None,
     ) -> bool:
-        waiter: Optional[tuple[int, _NonTextFamily]] = None
+        waiter: tuple[int, _NonTextFamily] | None = None
         while True:
-            previous_family: Optional[_NonTextFamily]
+            previous_family: _NonTextFamily | None
             with self._family_condition:
                 if waiter is None:
                     waiter = (self._next_wait_ticket, family)
@@ -576,13 +618,24 @@ class NonTextProcessManager:
                 self._family_condition.notify_all()
                 return True
 
-    def _release_family(self, family: _NonTextFamily) -> None:
+    def _release_family(
+        self,
+        family: _NonTextFamily,
+        *,
+        clear_if_unstarted: bool = False,
+    ) -> None:
         with self._family_condition:
             current = int(self._inflight.get(family, 0))
             if current <= 0:
                 return
             self._inflight[family] = current - 1
             if self._inflight[family] == 0:
+                if (
+                    clear_if_unstarted
+                    and self._active_family == family
+                    and self._worker_process is None
+                ):
+                    self._active_family = None
                 self._family_condition.notify_all()
                 self._idle_release_wakeup.set()
 
@@ -604,7 +657,7 @@ class NonTextProcessManager:
 
     def _discard_waiter_locked(
         self,
-        waiter: Optional[tuple[int, _NonTextFamily]],
+        waiter: tuple[int, _NonTextFamily] | None,
     ) -> None:
         if waiter is None:
             return
@@ -639,7 +692,7 @@ class NonTextProcessManager:
                     reason,
                 )
 
-    def get_loaded_runtime_family(self) -> Optional[str]:
+    def get_loaded_runtime_family(self) -> str | None:
         with self._family_condition:
             return self._active_family
 
@@ -708,8 +761,15 @@ class NonTextProcessManager:
             image,
         )
 
-    async def _release_family_async(self, family: _NonTextFamily) -> None:
-        await self._run_blocking_control_call(self._release_family, family)
+    async def _release_family_async(
+        self,
+        family: _NonTextFamily,
+        *,
+        clear_if_unstarted: bool = False,
+    ) -> None:
+        await self._run_blocking_control_call(
+            lambda: self._release_family(family, clear_if_unstarted=clear_if_unstarted)
+        )
 
     async def _invoke_async(
         self,
@@ -720,8 +780,10 @@ class NonTextProcessManager:
         timeout_seconds: int,
     ) -> Any:
         await self._acquire_family_async(family)
+        worker_started = False
         try:
             await self._run_blocking_control_call(self._ensure_worker_started, family)
+            worker_started = True
             future = await self._submit_request_async(operation, image)
             wrapped = asyncio.wrap_future(future)
             try:
@@ -729,7 +791,7 @@ class NonTextProcessManager:
                     asyncio.shield(wrapped),
                     timeout=timeout_seconds,
                 )
-            except asyncio.TimeoutError as exc:
+            except TimeoutError as exc:
                 timeout_message = RuntimeError(f"推理任务执行超时（>{timeout_seconds}s）")
                 self._fail_all_pending(timeout_message)
                 await asyncio.to_thread(
@@ -740,7 +802,10 @@ class NonTextProcessManager:
                 await asyncio.gather(wrapped, return_exceptions=True)
                 raise timeout_message from exc
         finally:
-            await self._release_family_async(family)
+            await self._release_family_async(
+                family,
+                clear_if_unstarted=not worker_started,
+            )
 
     async def get_image_embedding_async(self, image: np.ndarray) -> list[float]:
         return list(

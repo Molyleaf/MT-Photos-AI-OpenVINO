@@ -1,17 +1,18 @@
+from __future__ import annotations
+
 import os
 from dataclasses import dataclass
 from pathlib import Path
 
 from .common import _as_bool, _as_float, _as_int
 from .constants import (
-    CLIP_INFERENCE_DEVICE,
-    EXEC_TIMEOUT_SECONDS,
+    DEFAULT_MIN_EXEC_TIMEOUT_SECONDS,
+    DEFAULT_MIN_WORKER_STARTUP_TIMEOUT_SECONDS,
+    DEFAULT_TASK_TIMEOUT_SECONDS,
     INSIGHTFACE_PREPROCESS_WORKERS,
     INSIGHTFACE_REQUEST_CAPACITY,
     MAX_PENDING_IMAGE_REQUESTS,
     PROJECT_ROOT,
-    QUEUE_MAX_SIZE,
-    QUEUE_TIMEOUT_SECONDS,
 )
 
 
@@ -39,6 +40,7 @@ class ExecutionControlSettings:
     queue_timeout_seconds: int
     execution_timeout_seconds: int
     ocr_execution_timeout_seconds: int
+    worker_startup_timeout_seconds: float
     idle_release_timeout_seconds: float
     ocr_admission_capacity: int
     face_preprocess_worker_count: int
@@ -72,8 +74,13 @@ def load_runtime_path_settings() -> RuntimePathSettings:
 
 
 def load_clip_image_runtime_settings() -> ClipImageRuntimeSettings:
+    inference_device = str(os.environ.get("INFERENCE_DEVICE", "AUTO")).strip() or "AUTO"
+    clip_inference_device = (
+        str(os.environ.get("CLIP_INFERENCE_DEVICE", inference_device)).strip()
+        or inference_device
+    )
     return ClipImageRuntimeSettings(
-        inference_device=CLIP_INFERENCE_DEVICE,
+        inference_device=clip_inference_device,
         batch_size=max(
             1,
             _as_int(
@@ -89,9 +96,47 @@ def load_clip_image_runtime_settings() -> ClipImageRuntimeSettings:
 
 
 def load_execution_control_settings() -> ExecutionControlSettings:
-    configured_queue_capacity = max(1, QUEUE_MAX_SIZE)
+    configured_queue_capacity = max(
+        1,
+        _as_int(os.environ.get("INFERENCE_QUEUE_MAX_SIZE"), MAX_PENDING_IMAGE_REQUESTS),
+    )
     queue_capacity = min(MAX_PENDING_IMAGE_REQUESTS, configured_queue_capacity)
-    execution_timeout_seconds = max(1, EXEC_TIMEOUT_SECONDS)
+    task_timeout_seconds = max(
+        1,
+        _as_int(os.environ.get("INFERENCE_TASK_TIMEOUT"), DEFAULT_TASK_TIMEOUT_SECONDS),
+    )
+    queue_timeout_seconds = max(
+        1,
+        _as_int(os.environ.get("INFERENCE_QUEUE_TIMEOUT"), task_timeout_seconds),
+    )
+    execution_timeout_seconds = max(
+        1,
+        _as_int(
+            os.environ.get("INFERENCE_EXEC_TIMEOUT"),
+            max(DEFAULT_MIN_EXEC_TIMEOUT_SECONDS, task_timeout_seconds),
+        ),
+    )
+    ocr_execution_timeout_seconds = max(
+        1,
+        _as_int(
+            os.environ.get("OCR_EXEC_TIMEOUT"),
+            max(DEFAULT_MIN_EXEC_TIMEOUT_SECONDS, execution_timeout_seconds),
+        ),
+    )
+    default_worker_startup_timeout = max(
+        DEFAULT_MIN_WORKER_STARTUP_TIMEOUT_SECONDS,
+        float(execution_timeout_seconds),
+        float(ocr_execution_timeout_seconds),
+    )
+    raw_worker_startup_timeout = os.environ.get("NON_TEXT_WORKER_STARTUP_TIMEOUT")
+    if raw_worker_startup_timeout is not None and str(raw_worker_startup_timeout).strip():
+        worker_startup_timeout_seconds = max(
+            0.2,
+            _as_float(raw_worker_startup_timeout, default_worker_startup_timeout),
+        )
+    else:
+        worker_startup_timeout_seconds = default_worker_startup_timeout
+
     ocr_admission_capacity = max(
         1,
         min(
@@ -104,15 +149,10 @@ def load_execution_control_settings() -> ExecutionControlSettings:
     return ExecutionControlSettings(
         configured_queue_capacity=configured_queue_capacity,
         queue_capacity=queue_capacity,
-        queue_timeout_seconds=max(1, QUEUE_TIMEOUT_SECONDS),
+        queue_timeout_seconds=queue_timeout_seconds,
         execution_timeout_seconds=execution_timeout_seconds,
-        ocr_execution_timeout_seconds=max(
-            1,
-            _as_int(
-                os.environ.get("OCR_EXEC_TIMEOUT"),
-                max(30, execution_timeout_seconds),
-            ),
-        ),
+        ocr_execution_timeout_seconds=ocr_execution_timeout_seconds,
+        worker_startup_timeout_seconds=worker_startup_timeout_seconds,
         idle_release_timeout_seconds=max(
             0.0,
             _as_float(os.environ.get("NON_TEXT_IDLE_RELEASE_SECONDS"), 60.0),

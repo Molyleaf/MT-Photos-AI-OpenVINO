@@ -1,8 +1,13 @@
+from __future__ import annotations
+
 import logging
 import os
 import sys
 from dataclasses import dataclass
 from pathlib import Path
+
+os.environ.setdefault("NO_ALBUMENTATIONS_UPDATE", "1")
+os.environ.setdefault("OPENVINO_TELEMETRY_OPTOUT", "1")
 
 APP_DIR = Path(__file__).resolve().parent
 PROJECT_ROOT = APP_DIR.parent
@@ -23,7 +28,13 @@ KNOWN_LOGGER_NAMES = (
     "uvicorn.access",
     "rapidocr",
     "rapidocr.utils.log",
+    "RapidOCR",
 )
+
+
+def configure_runtime_environment() -> None:
+    os.environ.setdefault("NO_ALBUMENTATIONS_UPDATE", "1")
+    os.environ.setdefault("OPENVINO_TELEMETRY_OPTOUT", "1")
 
 
 @dataclass(frozen=True, slots=True)

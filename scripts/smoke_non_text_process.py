@@ -16,7 +16,6 @@ if str(APP_DIR) not in sys.path:
 
 from non_text_process import NonTextProcessManager
 
-
 _ORDERED_OPERATIONS = ("clip_img", "ocr", "represent")
 _ORDERED_FAMILIES = {
     "clip_img": "vision",

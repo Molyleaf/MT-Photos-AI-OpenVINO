@@ -1,26 +1,65 @@
+from __future__ import annotations
+
 import asyncio
 import logging
+import os
 import threading
 import time
 from abc import ABC, abstractmethod
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import AbstractAsyncContextManager, AbstractContextManager
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any
 
 import cv2
 import numpy as np
-from rapidocr import EngineType, RapidOCR
-from rapidocr.utils.log import logger as RAPIDOCR_LOGGER
 
 from .common import (
-    _AdmissionController,
-    _InferenceCancelled,
     NonTextFamily,
+    _AdmissionController,
     _as_contiguous_bgr_uint8,
+    _InferenceCancelled,
 )
 from .constants import LOG
 from .schemas import OCRBox, OCRResult
+
+# Lazy-loaded symbols (also patchable in unit tests).
+EngineType: Any = None
+RapidOCR: Any = None
+RAPIDOCR_LOGGER: Any = None
+
+
+def _get_rapidocr_engine_type() -> Any:
+    global EngineType
+    if EngineType is None:
+        from rapidocr import EngineType as _EngineType
+
+        EngineType = _EngineType
+    return EngineType
+
+
+def _get_rapidocr_cls() -> Any:
+    global RapidOCR
+    if RapidOCR is None:
+        from rapidocr import RapidOCR as _RapidOCR
+
+        RapidOCR = _RapidOCR
+    return RapidOCR
+
+
+def _get_rapidocr_logger() -> Any:
+    global RAPIDOCR_LOGGER
+    if RAPIDOCR_LOGGER is None:
+        from rapidocr.utils.log import logger as _rapidocr_logger
+
+        RAPIDOCR_LOGGER = _rapidocr_logger
+    return RAPIDOCR_LOGGER
+
+
+def _resolve_configured_log_level() -> int:
+    configured_name = str(os.environ.get("LOG_LEVEL", "WARNING")).strip().upper() or "WARNING"
+    resolved_level = getattr(logging, configured_name, logging.WARNING)
+    return int(resolved_level) if isinstance(resolved_level, int) else logging.WARNING
 
 
 class _SuppressExpectedRapidOCRNoTextFilter(logging.Filter):
@@ -31,8 +70,8 @@ class _SuppressExpectedRapidOCRNoTextFilter(logging.Filter):
 class RapidOCRMixin(ABC):
     _rapidocr_load_lock: Any
     _rapidocr_run_lock: Any
-    _rapidocr_engine: Optional[RapidOCR]
-    _rapidocr_runtime_cfg: Optional[Dict[str, Any]]
+    _rapidocr_engine: Any
+    _rapidocr_runtime_cfg: dict[str, Any] | None
     _ocr_executor: ThreadPoolExecutor
     _ocr_admission: _AdmissionController
     _ocr_execution_timeout_seconds: int
@@ -89,24 +128,24 @@ class RapidOCRMixin(ABC):
 
     @staticmethod
     def _configure_rapidocr_logger() -> None:
-        if getattr(RAPIDOCR_LOGGER, "_mt_expected_no_text_filter", None) is not None:
+        rapidocr_logger = _get_rapidocr_logger()
+        log_level = _resolve_configured_log_level()
+        rapidocr_logger.setLevel(log_level)
+        if getattr(rapidocr_logger, "_mt_expected_no_text_filter", None) is not None:
             return
 
         message_filter = _SuppressExpectedRapidOCRNoTextFilter()
-        RAPIDOCR_LOGGER.addFilter(message_filter)
-        for handler in RAPIDOCR_LOGGER.handlers:
+        rapidocr_logger.addFilter(message_filter)
+        for handler in rapidocr_logger.handlers:
             handler.addFilter(message_filter)
-        setattr(RAPIDOCR_LOGGER, "_mt_expected_no_text_filter", message_filter)
+        rapidocr_logger._mt_expected_no_text_filter = message_filter
 
     @staticmethod
     def _cfg_value(section: Any, key: str, default: Any = None) -> Any:
         if section is None:
             return default
         getter = getattr(section, "get", None)
-        if callable(getter):
-            value = getter(key, default)
-        else:
-            value = getattr(section, key, default)
+        value = getter(key, default) if callable(getter) else getattr(section, key, default)
         return default if value is None else value
 
     @staticmethod
@@ -114,7 +153,7 @@ class RapidOCRMixin(ABC):
         return str(getattr(value, "value", value)).strip().lower()
 
     @staticmethod
-    def _format_model_name(value: Any) -> Optional[str]:
+    def _format_model_name(value: Any) -> str | None:
         if value is None:
             return None
         raw = str(value).strip()
@@ -122,14 +161,15 @@ class RapidOCRMixin(ABC):
             return None
         return Path(raw).name
 
-    def _build_rapidocr_init_params(self) -> Dict[str, Any]:
+    def _build_rapidocr_init_params(self) -> dict[str, Any]:
+        engine_type = _get_rapidocr_engine_type()
         return {
-            "Det.engine_type": EngineType.OPENVINO,
-            "Cls.engine_type": EngineType.OPENVINO,
-            "Rec.engine_type": EngineType.OPENVINO,
+            "Det.engine_type": engine_type.OPENVINO,
+            "Cls.engine_type": engine_type.OPENVINO,
+            "Rec.engine_type": engine_type.OPENVINO,
         }
 
-    def _snapshot_rapidocr_runtime_config(self, engine: RapidOCR) -> Dict[str, Any]:
+    def _snapshot_rapidocr_runtime_config(self, engine: Any) -> dict[str, Any]:
         cfg = getattr(engine, "cfg", None)
         if cfg is None:
             raise RuntimeError("RapidOCR initialized without runtime cfg metadata.")
@@ -154,18 +194,19 @@ class RapidOCRMixin(ABC):
         }
 
     @staticmethod
-    def _validate_rapidocr_backend(engine: RapidOCR) -> None:
+    def _validate_rapidocr_backend(engine: Any) -> None:
         cfg = getattr(engine, "cfg", None)
         if cfg is None:
             raise RuntimeError("RapidOCR initialized without runtime cfg metadata.")
 
-        backend_errors: List[str] = []
+        expected_openvino = _get_rapidocr_engine_type().OPENVINO.value
+        backend_errors: list[str] = []
         for section_name in ("Det", "Cls", "Rec"):
             section_cfg = getattr(cfg, section_name, None)
             engine_name = RapidOCRMixin._normalize_engine_name(
                 getattr(section_cfg, "engine_type", None)
             )
-            if engine_name != EngineType.OPENVINO.value:
+            if engine_name != expected_openvino:
                 backend_errors.append(f"{section_name}.engine_type={engine_name or 'missing'}")
 
         if backend_errors:
@@ -174,11 +215,12 @@ class RapidOCRMixin(ABC):
                 f"{', '.join(backend_errors)}. No silent fallback is allowed."
             )
 
-    def _instantiate_rapidocr(self) -> RapidOCR:
+    def _instantiate_rapidocr(self) -> Any:
         self._configure_rapidocr_logger()
         init_params = self._build_rapidocr_init_params()
+        rapidocr_cls = _get_rapidocr_cls()
         try:
-            engine = RapidOCR(params=init_params)
+            engine = rapidocr_cls(params=init_params)
         except Exception as exc:
             LOG.warning(
                 "RapidOCR native initialization/download check failed: %s",
@@ -186,6 +228,8 @@ class RapidOCRMixin(ABC):
                 exc_info=True,
             )
             raise RuntimeError("RapidOCR 初始化失败，无法以 OpenVINO 默认配置启动。") from exc
+        # RapidOCR 3.10+ resets its logger level to Global.log_level inside __init__.
+        self._configure_rapidocr_logger()
         self._validate_rapidocr_backend(engine)
         return engine
 
@@ -251,7 +295,7 @@ class RapidOCRMixin(ABC):
     def _run_rapidocr(
         self,
         image: np.ndarray,
-        cancel_event: Optional[threading.Event] = None,
+        cancel_event: threading.Event | None = None,
     ) -> OCRResult:
         engine = self._rapidocr_engine
         if engine is None:
@@ -285,9 +329,9 @@ class RapidOCRMixin(ABC):
         if not ocr_items:
             return OCRResult(texts=[], scores=[], boxes=[])
 
-        texts: List[str] = []
-        scores: List[str] = []
-        boxes: List[OCRBox] = []
+        texts: list[str] = []
+        scores: list[str] = []
+        boxes: list[OCRBox] = []
 
         for item in ocr_items:
             if not isinstance(item, (list, tuple)) or len(item) < 3:
@@ -311,15 +355,15 @@ class RapidOCRMixin(ABC):
         return OCRResult(texts=texts, scores=scores, boxes=boxes)
 
     @staticmethod
-    def _raise_if_cancelled(cancel_event: Optional[threading.Event]) -> None:
+    def _raise_if_cancelled(cancel_event: threading.Event | None) -> None:
         if cancel_event is not None and cancel_event.is_set():
             raise _InferenceCancelled("OCR task cancelled")
 
     def _run_rapidocr_builtin(
         self,
-        engine: RapidOCR,
+        engine: Any,
         image: np.ndarray,
-        cancel_event: Optional[threading.Event] = None,
+        cancel_event: threading.Event | None = None,
     ) -> OCRResult:
         self._raise_if_cancelled(cancel_event)
         total_started_at = time.perf_counter()
@@ -339,7 +383,7 @@ class RapidOCRMixin(ABC):
     async def _infer_ocr_async(
         self,
         image: np.ndarray,
-        cancel_event: Optional[threading.Event] = None,
+        cancel_event: threading.Event | None = None,
     ) -> OCRResult:
         if self._rapidocr_engine is None:
             raise RuntimeError("RapidOCR model is not loaded.")

@@ -16,7 +16,6 @@ if str(APP_DIR) not in sys.path:
 
 from non_text_process import NonTextProcessManager
 
-
 _ORDERED_OPERATIONS = ("clip_img", "ocr", "represent")
 _ORDERED_FAMILIES = {
     "clip_img": "vision",
@@ -134,6 +133,16 @@ def _hung_non_text_worker(request_queue, response_queue) -> None:
         )
         request_queue.task_done()
     response_queue.put({"kind": "stopped", "pid": pid})
+
+
+def _startup_hung_worker(request_queue, response_queue) -> None:
+    del request_queue, response_queue
+    time.sleep(30.0)
+
+
+def _startup_crash_worker(request_queue, response_queue) -> None:
+    del request_queue, response_queue
+    os._exit(42)
 
 
 def _mixed_latency_non_text_worker(request_queue, response_queue) -> None:
@@ -423,7 +432,7 @@ class NonTextProcessManagerTests(unittest.IsolatedAsyncioTestCase):
         results = await asyncio.wait_for(asyncio.gather(*tasks), timeout=12.0)
         pids = [
             _extract_operation_pid(operation, payload)
-            for operation, payload in zip(operation_order, results)
+            for operation, payload in zip(operation_order, results, strict=True)
         ]
         self.assertEqual(3, len(results))
         self.assertEqual(3, len(set(pids)))
@@ -476,6 +485,48 @@ class NonTextProcessManagerTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(ocr_pids)
         self.assertTrue(face_pids)
         self.assertGreaterEqual(len(set(clip_pids + ocr_pids + face_pids)), 2)
+
+    async def test_worker_startup_timeout_cleans_up_and_resets_family(self) -> None:
+        await asyncio.to_thread(self.manager.release_all_models)
+        with patch.dict(
+            os.environ,
+            {
+                "NON_TEXT_WORKER_STARTUP_TIMEOUT": "0.6",
+                "NON_TEXT_IDLE_RELEASE_SECONDS": "0",
+            },
+            clear=False,
+        ):
+            self.manager = NonTextProcessManager(worker_target=_startup_hung_worker)
+
+        image = np.zeros((4, 4, 3), dtype=np.uint8)
+        started = time.monotonic()
+        with self.assertRaisesRegex(RuntimeError, "did not become ready within 0.6s"):
+            await self.manager.get_ocr_results_async(image)
+        elapsed = time.monotonic() - started
+
+        self.assertLess(elapsed, 5.0)
+        self.assertIsNone(self.manager.get_loaded_runtime_family())
+
+    async def test_worker_startup_crash_fails_fast_without_waiting_full_timeout(self) -> None:
+        await asyncio.to_thread(self.manager.release_all_models)
+        with patch.dict(
+            os.environ,
+            {
+                "NON_TEXT_WORKER_STARTUP_TIMEOUT": "15.0",
+                "NON_TEXT_IDLE_RELEASE_SECONDS": "0",
+            },
+            clear=False,
+        ):
+            self.manager = NonTextProcessManager(worker_target=_startup_crash_worker)
+
+        image = np.zeros((4, 4, 3), dtype=np.uint8)
+        started = time.monotonic()
+        with self.assertRaisesRegex(RuntimeError, "exited unexpectedly during startup"):
+            await self.manager.get_ocr_results_async(image)
+        elapsed = time.monotonic() - started
+
+        self.assertLess(elapsed, 5.0)
+        self.assertIsNone(self.manager.get_loaded_runtime_family())
 
 
 if __name__ == "__main__":
