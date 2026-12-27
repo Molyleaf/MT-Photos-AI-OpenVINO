@@ -77,3 +77,58 @@ def test_staged_onnx_rope_patch_matches_ort() -> None:
         / (np.linalg.norm(ort_se) * np.linalg.norm(ov_se))
     )
     assert cos >= 0.9999
+
+
+@pytest.mark.skipif(
+    not (MODEL_DIR / "model_quantized.onnx").is_file()
+    or not (MODEL_DIR / "vision_encoder_quantized.onnx").is_file(),
+    reason="Staged ONNX models absent",
+)
+def test_multimodal_image_and_text_cosine_matches_ort_in_both_modes() -> None:
+    """Guard against OpenVINO CPU config regressions (e.g. FTZ/DAZ breaking image fusion)."""
+    import onnxruntime as ort
+    import openvino as ov
+
+    from app.embeddinggemma.engine import _build_openvino_cpu_config
+
+    model_path = MODEL_DIR / "model_quantized.onnx"
+    vision_path = MODEL_DIR / "vision_encoder_quantized.onnx"
+    core = ov.Core()
+    rng = np.random.default_rng(42)
+    pre = preprocess_image(rng.integers(0, 255, size=(480, 640, 3), dtype=np.uint8), max_soft_tokens=280)
+
+    vis_comp = core.compile_model(str(vision_path), "CPU", _build_openvino_cpu_config(core, num_streams=0, num_threads=0))
+    vreq = vis_comp.create_infer_request()
+    vmap = {p.get_any_name(): i for i, p in enumerate(vis_comp.inputs)}
+    vreq.set_input_tensor(vmap["pixel_values"], ov.Tensor(np.ascontiguousarray(pre.pixel_values), shared_memory=True))
+    vreq.set_input_tensor(vmap["pixel_position_ids"], ov.Tensor(np.ascontiguousarray(pre.pixel_position_ids), shared_memory=True))
+    vreq.infer()
+    img_feat = np.ascontiguousarray(np.array(vreq.get_output_tensor(0).data, copy=True), dtype=np.float32)
+
+    img_ids, img_am = build_image_prompt_ids(pre.num_soft_tokens, load_special_tokens(MODEL_DIR))
+    empty = np.zeros((0, 512), dtype=np.float32)
+    img_feed = {
+        "input_ids": img_ids,
+        "attention_mask": img_am,
+        "image_features": img_feat,
+        "video_features": empty,
+        "audio_features": empty,
+    }
+
+    ort_sess = ort.InferenceSession(str(model_path), providers=["CPUExecutionProvider"])
+    _, ort_img = ort_sess.run(None, img_feed)
+
+    for num_streams in (0, 1):
+        cfg = _build_openvino_cpu_config(core, num_streams=num_streams, num_threads=0)
+        comp = core.compile_model(str(model_path), "CPU", cfg)
+        req = comp.create_infer_request()
+        imap = {p.get_any_name(): i for i, p in enumerate(comp.inputs)}
+        for k, v in img_feed.items():
+            req.set_input_tensor(imap[k], ov.Tensor(np.ascontiguousarray(v), shared_memory=True))
+        req.infer()
+        ov_img = np.array(req.get_output_tensor(1).data, copy=True)
+        cos_img = float(
+            np.dot(ort_img.ravel(), ov_img.ravel())
+            / (np.linalg.norm(ort_img) * np.linalg.norm(ov_img))
+        )
+        assert cos_img >= 0.9999, f"num_streams={num_streams} image fusion cos={cos_img}"
