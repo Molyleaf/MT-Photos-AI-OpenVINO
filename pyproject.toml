@@ -1,7 +1,7 @@
 [project]
 name = "mt-photos-ai-openvino"
-version = "2.1.0"
-description = "MT-Photos AI unified pure-CPU resident high-concurrency service (EmbeddingGemma 2 + RapidOCR + InsightFace)"
+version = "3.0.0"
+description = "MT-Photos AI unified permanent-resident high-concurrency service (WeMM-Embedding-2B 512d MRL + RapidOCR + InsightFace)"
 readme = "README.md"
 license = { file = "LICENSE" }
 requires-python = ">=3.13,<3.15"
@@ -46,6 +46,7 @@ target-version = "py314"
 line-length = 120
 extend-exclude = [
     "example",
+    "experiments",
     "models",
     "cache",
     "logs",

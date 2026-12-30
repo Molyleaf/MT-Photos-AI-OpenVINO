@@ -15,17 +15,18 @@ from app.config import (
     load_engine_settings,
     prepare_windows_openvino_runtime,
 )
-from app.embeddinggemma import EmbeddingGemmaEngine
 from app.insightface import InsightFaceEngine
 from app.rapidocr import RapidOCREngine
 from app.schemas import OCRResult, RepresentResult
+from app.wemm import WeMMEngine
 
 
 class ResidentAIEngine:
     """
-    Unified single-process, permanent-memory-resident, pure-CPU parallel AI engine:
-      - app.embeddinggemma: shared INT8 fusion/text backbone + vision encoder (multi-stream + text micro-batching)
-      - app.rapidocr: multi-instance OpenVINO CPU OCR pool
+    Unified single-process, permanent-memory-resident high-concurrency AI engine (v3.0.0):
+      - app.wemm:        WeMM-Embedding-2B (512d MRL, branchless Block-Schur INT8_ASYM,
+                         GPU: V=f16/B=f32, CPU: V=f32/B=f32, AUTO Intel GPU / CPU)
+      - app.rapidocr:    multi-instance OpenVINO CPU OCR pool
       - app.insightface: multi-worker ORT + OpenVINO EP CPU face pool (antelopev2)
     """
 
@@ -38,15 +39,18 @@ class ResidentAIEngine:
         except Exception:
             pass
         self.settings = settings or load_engine_settings()
-        self.embedding = EmbeddingGemmaEngine(
+        self.embedding = WeMMEngine(
             model_dir=self.settings.embedding_model_dir,
             ov_cache_dir=self.settings.ov_cache_dir,
-            max_soft_tokens=self.settings.max_soft_tokens,
+            device=self.settings.embedding_device,
+            vision_device=self.settings.embedding_vision_device,
+            backbone_device=self.settings.embedding_backbone_device,
+            min_pixels=self.settings.embedding_min_pixels,
+            max_pixels=self.settings.embedding_max_pixels,
             text_prompt_prefix=self.settings.text_prompt_prefix,
             text_context_length=self.settings.text_context_length,
             openai_text_prompt_prefix=self.settings.openai_text_prompt_prefix,
             openai_text_context_length=self.settings.openai_text_context_length,
-            prefer_int8=self.settings.prefer_int8,
             num_streams=self.settings.embedding_num_streams,
             num_threads=self.settings.embedding_num_threads,
             text_max_batch_size=self.settings.text_max_batch_size,

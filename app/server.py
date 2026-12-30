@@ -1,3 +1,5 @@
+"""FastAPI unified entrypoint (`uvicorn app.server:app`) for MT-Photos and OpenAI-compatible Embeddings APIs."""
+
 from __future__ import annotations
 
 import asyncio
@@ -24,7 +26,6 @@ from app.config import (
     configure_logging,
     load_server_settings,
 )
-from app.embeddinggemma import encode_embedding_base64
 from app.engine import ResidentAIEngine
 from app.image_io import read_image_from_upload
 from app.schemas import (
@@ -38,6 +39,7 @@ from app.schemas import (
     RestartResponse,
     TextClipRequest,
 )
+from app.wemm import encode_embedding_base64
 
 configure_logging()
 
@@ -57,9 +59,9 @@ def _render_status_page() -> str:
     <style>p{{text-align: center;}}</style>
 </head>
 <body>
-<p style="font-weight: 600;">MT Photos 智能识别服务 v{__version__} (OpenVINO 纯 CPU 常驻高并发单容器版)</p>
-<p>服务状态：运行中（EmbeddingGemma 2 + RapidOCR + InsightFace 全模型常驻并行推理）</p>
-<p>OpenAI 兼容接口：<code>/v1/embeddings</code> &amp; <code>/v1/models</code>（模型名：<code>{model_name}</code>，复用 <code>API_AUTH_KEY</code>）</p>
+<p style="font-weight: 600;">MT Photos 智能识别服务 v{__version__} (OpenVINO AUTO Intel GPU / CPU 常驻高并发单容器版)</p>
+<p>服务状态：运行中（WeMM-Embedding-2B 512d MRL + RapidOCR + InsightFace 全模型常驻并行推理）</p>
+<p>OpenAI 兼容接口：<code>/v1/embeddings</code> &amp; <code>/v1/models</code>（模型名：<code>{model_name}</code>，官方 512 维 MRL，复用 <code>API_AUTH_KEY</code>）</p>
 <p>使用方法：<a href="https://mtmt.tech/docs/advanced/ocr_api">https://mtmt.tech/docs/advanced/ocr_api</a></p>
 <p>作者：https://github.com/Molyleaf/MT-Photos-AI-OpenVINO</p>
 </body>
@@ -228,7 +230,7 @@ async def lifespan(app: FastAPI):
     global engine_instance
     configure_logging()
     LOGGER.info(
-        "应用启动 v%s：加载并预热常驻并行引擎（EmbeddingGemma 2 + RapidOCR + InsightFace）。",
+        "应用启动 v%s：加载并预热常驻并行引擎（WeMM-Embedding-2B 512d MRL + RapidOCR + InsightFace）。",
         __version__,
     )
     instance = ResidentAIEngine()
@@ -246,7 +248,7 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(
     title="MT-Photos AI 统一服务",
-    description="单容器纯 CPU 常驻内存高并发 AI 服务（EmbeddingGemma 2 + RapidOCR + InsightFace + OpenAI Embeddings 兼容）。",
+    description="单容器常驻内存高并发 AI 服务（WeMM-Embedding-2B 512d MRL AUTO Intel GPU/CPU + RapidOCR + InsightFace + OpenAI Embeddings 兼容）。",
     version=__version__,
     lifespan=lifespan,
 )
@@ -397,7 +399,7 @@ async def list_openai_models():
             OpenAIModelObject(
                 id=model_name,
                 created=_SERVICE_STARTED_AT,
-                owned_by="google",
+                owned_by="tencent",
             )
         ]
     )
@@ -426,7 +428,7 @@ async def retrieve_openai_model(model_id: str):
     return OpenAIModelObject(
         id=model_name,
         created=_SERVICE_STARTED_AT,
-        owned_by="google",
+        owned_by="tencent",
     )
 
 

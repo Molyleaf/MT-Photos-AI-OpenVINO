@@ -1,3 +1,5 @@
+"""Runtime configuration, hardware topology detection (NUMA/cgroup/AVX-512 VNNI), logging, and Windows OpenVINO DLL setup."""
+
 from __future__ import annotations
 
 import importlib
@@ -22,13 +24,15 @@ _HANDLER_FLAG = "_mt_photos_ai_handler"
 API_AUTH_KEY_DEFAULT = "mt_photos_ai_extra"
 DEFAULT_SERVER_PORT = 8060
 INSIGHTFACE_MODEL_NAME = "antelopev2"
-EMBEDDING_DIMS = 768
-DEFAULT_MAX_SOFT_TOKENS = 280
-DEFAULT_TEXT_PROMPT_PREFIX = "task: search result | query: "
+EMBEDDING_DIMS = 512
+DEFAULT_EMBEDDING_DEVICE = "AUTO"
+DEFAULT_EMBEDDING_MIN_PIXELS = 4096
+DEFAULT_EMBEDDING_MAX_PIXELS = 262144  # res_256: 512x512 -> 256 merged vision tokens
+DEFAULT_TEXT_PROMPT_PREFIX = ""
 EMBEDDING_NATIVE_MAX_CONTEXT_LENGTH = 8192
 EMBEDDING_ARCH_MAX_CONTEXT_LENGTH = 262144
 DEFAULT_TEXT_CONTEXT_LENGTH = EMBEDDING_NATIVE_MAX_CONTEXT_LENGTH
-DEFAULT_OPENAI_EMBEDDING_MODEL = "embeddinggemma-2"
+DEFAULT_OPENAI_EMBEDDING_MODEL = "wemm-embedding-2b"
 DEFAULT_OPENAI_TEXT_PROMPT_PREFIX = ""
 DEFAULT_OPENAI_TEXT_CONTEXT_LENGTH = EMBEDDING_NATIVE_MAX_CONTEXT_LENGTH
 DEFAULT_TEXT_MAX_BATCH_TOKENS = 8192
@@ -38,7 +42,7 @@ _KNOWN_LOGGER_NAMES = (
     LOG_NAMESPACE,
     f"{LOG_NAMESPACE}.server",
     f"{LOG_NAMESPACE}.engine",
-    f"{LOG_NAMESPACE}.embeddinggemma",
+    f"{LOG_NAMESPACE}.wemm",
     f"{LOG_NAMESPACE}.rapidocr",
     f"{LOG_NAMESPACE}.insightface",
     "uvicorn",
@@ -96,7 +100,7 @@ def as_context_length(value: Any, default: int) -> int:
 
 
 def as_streams_setting(value: Any, default: int = 0) -> int:
-    """Parse stream count setting; 'auto' or <=0 means OpenVINO AUTO all-core streams."""
+    """Parse stream count setting; 'auto' or <=0 means NUMA-aware automatic stream planning."""
     if value is None:
         return default
     raw = str(value).strip().lower()
@@ -248,10 +252,13 @@ class EngineSettings:
     insightface_root: Path
     insightface_model_root: Path
     ov_cache_dir: Path
-    max_soft_tokens: int
+    embedding_device: str
+    embedding_vision_device: str
+    embedding_backbone_device: str
+    embedding_min_pixels: int
+    embedding_max_pixels: int
     text_prompt_prefix: str
     text_context_length: int
-    prefer_int8: bool
     embedding_num_streams: int
     text_max_batch_size: int
     text_batch_wait_seconds: float
@@ -301,11 +308,11 @@ def load_engine_settings() -> EngineSettings:
         os.environ.get("MODEL_PATH", str(PROJECT_ROOT / "models"))
     ).expanduser().resolve()
 
-    emb_dir_raw = str(os.environ.get("EMBEDDING_GEMMA2_MODEL_DIR", "")).strip()
+    emb_dir_raw = str(os.environ.get("WEMM_MODEL_DIR", "")).strip()
     embedding_model_dir = (
         Path(emb_dir_raw).expanduser().resolve()
         if emb_dir_raw
-        else (model_base_path / "embeddinggemma-2" / "onnx").resolve()
+        else (model_base_path / "wemm-embedding-2b" / "ov").resolve()
     )
 
     ov_cache_raw = str(os.environ.get("OV_CACHE_DIR", "")).strip()
@@ -316,23 +323,26 @@ def load_engine_settings() -> EngineSettings:
     )
     ov_cache_dir.mkdir(parents=True, exist_ok=True)
 
-    # Adaptive worker scaling to saturate multi-core CPUs while keeping each worker
-    # within a single NUMA node to avoid cross-socket UPI memory traffic.
+    # Adaptive NUMA-aware worker & thread caps for dual-socket 2x24C (48C96T, 2 NUMA):
+    # - Cap OCR <= 8 workers, Face <= 6 workers; keep per-worker intra_op_threads <= 8 and
+    #   within a single NUMA node so OCR/Face never cause cross-socket traffic or starve WeMM bandwidth.
     default_ocr_workers = max(2, min(8, cpu_count // 4)) if cpu_count >= 4 else 1
     ocr_raw = as_streams_setting(os.environ.get("OCR_NUM_WORKERS"), 0)
     ocr_workers = ocr_raw if ocr_raw > 0 else default_ocr_workers
-    default_ocr_threads = max(2, min(per_numa_cpus, cpu_count // max(1, ocr_workers)))
+    ocr_per_numa = max(1, math.ceil(ocr_workers / numa_nodes))
+    default_ocr_threads = max(2, min(8, per_numa_cpus // ocr_per_numa))
     ocr_threads_raw = as_int(os.environ.get("OCR_INTRA_OP_THREADS"), 0)
     ocr_threads = ocr_threads_raw if ocr_threads_raw > 0 else default_ocr_threads
 
     default_face_workers = max(2, min(6, cpu_count // 4)) if cpu_count >= 4 else 1
     face_raw = as_streams_setting(os.environ.get("FACE_NUM_WORKERS"), 0)
     face_workers = face_raw if face_raw > 0 else default_face_workers
-    default_face_threads = max(2, min(per_numa_cpus, cpu_count // max(1, face_workers)))
+    face_per_numa = max(1, math.ceil(face_workers / numa_nodes))
+    default_face_threads = max(2, min(8, per_numa_cpus // face_per_numa))
     face_threads_raw = as_int(os.environ.get("FACE_INTRA_OP_THREADS"), 0)
     face_threads = face_threads_raw if face_threads_raw > 0 else default_face_threads
 
-    # 0 = let OpenVINO AUTO topology/NUMA planner pick optimal physical core threads;
+    # 0 = let OpenVINO NUMA-aware topology planner pick optimal physical core threads;
     # honor cgroup container quota if capped below host cores.
     emb_threads_raw = as_int(os.environ.get("EMBEDDING_NUM_THREADS"), 0)
     if emb_threads_raw > 0:
@@ -342,22 +352,38 @@ def load_engine_settings() -> EngineSettings:
     else:
         emb_threads = 0
 
+    emb_device = (
+        str(os.environ.get("EMBEDDING_DEVICE", DEFAULT_EMBEDDING_DEVICE)).strip()
+        or DEFAULT_EMBEDDING_DEVICE
+    )
+    emb_vision_device = str(os.environ.get("EMBEDDING_VISION_DEVICE", "")).strip()
+    emb_backbone_device = str(os.environ.get("EMBEDDING_BACKBONE_DEVICE", "")).strip()
+
+    min_pixels = max(
+        1024,
+        as_int(os.environ.get("EMBEDDING_MIN_PIXELS"), DEFAULT_EMBEDDING_MIN_PIXELS),
+    )
+    max_pixels = max(
+        min_pixels,
+        as_int(os.environ.get("EMBEDDING_MAX_PIXELS"), DEFAULT_EMBEDDING_MAX_PIXELS),
+    )
+
     return EngineSettings(
         model_base_path=model_base_path,
         embedding_model_dir=embedding_model_dir,
         insightface_root=model_base_path / "insightface",
         insightface_model_root=model_base_path / "insightface" / "models",
         ov_cache_dir=ov_cache_dir,
-        max_soft_tokens=max(
-            70,
-            as_int(os.environ.get("EMBEDDING_MAX_SOFT_TOKENS"), DEFAULT_MAX_SOFT_TOKENS),
-        ),
+        embedding_device=emb_device,
+        embedding_vision_device=emb_vision_device,
+        embedding_backbone_device=emb_backbone_device,
+        embedding_min_pixels=min_pixels,
+        embedding_max_pixels=max_pixels,
         text_prompt_prefix=os.environ.get("TEXT_CLIP_PROMPT_PREFIX", DEFAULT_TEXT_PROMPT_PREFIX),
         text_context_length=as_context_length(
             os.environ.get("TEXT_CLIP_CONTEXT_LENGTH"),
             DEFAULT_TEXT_CONTEXT_LENGTH,
         ),
-        prefer_int8=as_bool(os.environ.get("TEXT_CLIP_PREFER_INT8"), True),
         embedding_num_streams=as_streams_setting(os.environ.get("EMBEDDING_NUM_STREAMS"), 0),
         text_max_batch_size=max(1, as_int(os.environ.get("TEXT_BATCH_MAX_SIZE"), 16)),
         text_batch_wait_seconds=max(

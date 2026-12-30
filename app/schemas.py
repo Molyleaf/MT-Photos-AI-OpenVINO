@@ -95,7 +95,7 @@ class OpenAIModelObject(BaseModel):
     id: str
     object: Literal["model"] = "model"
     created: int
-    owned_by: str = "google"
+    owned_by: str = "tencent"
 
 
 class OpenAIModelListResponse(BaseModel):

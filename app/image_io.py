@@ -1,3 +1,5 @@
+"""Pure OpenCV image upload decoding and normalization (GIF first-frame, 16-bit downscale, BGR uint8; zero PIL/ffmpeg)."""
+
 from __future__ import annotations
 
 import asyncio
