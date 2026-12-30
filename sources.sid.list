@@ -1,0 +1,2 @@
+# 仅用于构建阶段按需安装 Debian Trixie 尚未收录的 Intel GPU compute runtime (intel-opencl-icd / libze-intel-gpu1)。
+deb https://mirrors.tuna.tsinghua.edu.cn/debian/ sid main contrib non-free non-free-firmware

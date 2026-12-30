@@ -17,10 +17,11 @@ models/insightface
 models/qa-clip
 models/rapidocr
 models/embeddinggemma-2
+models/wemm-embedding-2b
 cache/
 example/
+experiments/
 
 server.log
 
 logs/
-

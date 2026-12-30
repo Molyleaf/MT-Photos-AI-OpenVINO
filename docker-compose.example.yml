@@ -1,12 +1,22 @@
 services:
   mt-photos-ai-openvino:
-    image: molyleaf/mt-photos-ai-openvino:2.1.0
+    image: molyleaf/mt-photos-ai-openvino:3.0.0
     container_name: mt-photos-ai-openvino
     init: true
     security_opt:
       - no-new-privileges:true
     ports:
       - "8060:8060"
+    # ── 可选：Intel 核显 / 独显硬件加速（透传 /dev/dri 时 EMBEDDING_DEVICE=AUTO 将自动启用 Intel GPU）──
+    # 无 Intel GPU 的双路至强纯 CPU 服务器无需映射 /dev/dri，服务会自动零报错回落至 NUMA 优化的多流 CPU 推理。
+    # devices:
+    #   - /dev/dri:/dev/dri
+    # group_add:
+    #   - "render"   # 或宿主机 /dev/dri/renderD128 对应的数字 GID（如 "109"）
+    #   - "video"
+    # volumes:
+    #   # 启用 Intel GPU 时强烈建议挂载 OpenVINO OpenCL 编译缓存卷（全四模态冷启动由 ~25.9s 降至 ~6.2s）
+    #   - ./cache/openvino:/cache/openvino
     environment:
       # 统一鉴权密钥（MT-Photos 请求头 api-key 与 OpenWebUI Authorization: Bearer 共用）
       API_AUTH_KEY: "mt_photos_ai_extra"
@@ -14,33 +24,40 @@ services:
       LOG_LEVEL: "WARNING"
       TZ: "Asia/Shanghai"
 
-      # ── EmbeddingGemma 2（双路 2×12C / 24C48T / 2 NUMA / AVX-512 VNNI 最优参数）──
-      # auto：OpenVINO 自动在每个 NUMA 节点本地复制只读权重并独立分配并发流（双路下各 NUMA 独立流 + 双缓冲 2× 槽位）
-      # EMBEDDING_NUM_THREADS=0：由 OpenVINO NUMA 调度器按物理核自动亲和绑核，避免 SMT 争抢 AVX-512 VNNI 单元，零跨 NUMA 损失
+      # ── WeMM-Embedding-2B（官方 512 维 MRL，无分支 Block-Schur INT8_ASYM；GPU: V=f16/B=f32，CPU: V=f32/B=f32）──
+      # AUTO：检测到 Intel GPU（透传 /dev/dri）时自动优先调用 Intel GPU；无 Intel GPU 时无缝回落 CPU
+      # 可按需手动锁定 "CPU"、"GPU.0"，或分别指定 EMBEDDING_VISION_DEVICE / EMBEDDING_BACKBONE_DEVICE
+      EMBEDDING_DEVICE: "AUTO"
+      # 图像动态长宽比分辨率档位：默认 res_256 (max_pixels=262144 -> 正方形 512x512 = 256 视觉 token)
+      # 若追求极致图片索引吞吐可改为 res_144 (147456)
+      EMBEDDING_MIN_PIXELS: "4096"
+      EMBEDDING_MAX_PIXELS: "262144"
+      # 双路 2×24 核（48C96T, 2 NUMA）纯 CPU 优化：
+      # auto：自动按 min(numa_nodes * 4, max(2, cpu_count // 6)) 规划流数（2×24 核下默认 8 流，兼顾全核吞吐与内存安全）
+      # EMBEDDING_NUM_THREADS=0：由 OpenVINO NUMA 调度器按物理核自动亲和绑核，避免 SMT 争抢与跨 NUMA 通信
       EMBEDDING_NUM_STREAMS: "auto"
       EMBEDDING_NUM_THREADS: "0"
-      # 图像视觉 soft token 预算（280 为官方默认精度；若追求双倍照片索引吞吐可改为 140）
-      EMBEDDING_MAX_SOFT_TOKENS: "280"
-      # 全文本端点统一开放至 EmbeddingGemma 2 官方最大 8,192 tokens 上下文
+      # 全文本端点默认开放至 8,192 tokens 上下文（WeMM-Embedding-2B 原生 RoPE 上限 262,144；CPU 完整覆盖 8K，Intel iGPU 单次建议 <=4096）
       TEXT_CLIP_CONTEXT_LENGTH: "8192"
       OPENAI_EMBEDDING_CONTEXT_LENGTH: "8192"
-      # OpenAI 兼容接口（供 OpenWebUI 使用；默认不强制拼接查询前缀，由 OpenWebUI 分别配置查询/内容前缀）
-      OPENAI_EMBEDDING_MODEL_NAME: "embeddinggemma-2"
+      # OpenAI 兼容接口（供 OpenWebUI 使用；默认输出官方 512 维 MRL，支持 dimensions=1..512 截断）
+      OPENAI_EMBEDDING_MODEL_NAME: "wemm-embedding-2b"
       OPENAI_EMBEDDING_PROMPT_PREFIX: ""
-      # Stream-Aware 动态微批（短查询按流公平分片吃满全核；>=96 tokens 文档自动 bs=1 零 Padding + LJF 并发）
+      # Right-Padding 连续微批（空闲流充足时 0ms 即时发射；>=96 tokens 自动 bs=1 零 Padding；>512 tokens 走独立长文本隔离通道防内存膨胀）
       TEXT_BATCH_MAX_SIZE: "16"
       TEXT_BATCH_MAX_TOKENS: "8192"
       TEXT_BATCH_WAIT_MS: "2"
 
-      # ── RapidOCR & InsightFace（双路 24 物理核对称配置：4×6=24 核，单 worker 6 线程 <= 单 NUMA 12 核，绝不跨 NUMA）──
-      # 若迁移到单路或其他核数宿主机，可将 *_NUM_WORKERS 与 *_INTRA_OP_THREADS 均设为 "0" 自动自适应
-      OCR_NUM_WORKERS: "4"
-      OCR_INTRA_OP_THREADS: "6"
-      FACE_NUM_WORKERS: "4"
-      FACE_INTRA_OP_THREADS: "6"
+      # ── RapidOCR & InsightFace（双路 2×24 核 / 2 NUMA 自适应均衡，单 worker 线程控制在单 NUMA 内 <=8）──
+      # 设为 "0" 自动自适应（2×24 核 2 NUMA 下默认 OCR 8×8、Face 6×8；单路宿主机自动按核数缩放）
+      OCR_NUM_WORKERS: "0"
+      OCR_INTRA_OP_THREADS: "0"
+      FACE_NUM_WORKERS: "0"
+      FACE_INTRA_OP_THREADS: "0"
 
       # ── 预处理与全局准入 ──
-      PREPROCESS_WORKERS: "12"
+      # MT-Photos 推荐阈值：以文搜图相似度阈值 0.39 ~ 0.42；相似照片去重阈值 0.78 ~ 0.85
+      PREPROCESS_WORKERS: "16"
       MAX_CONCURRENT_REQUESTS: "64"
       PREWARM_MODELS: "true"
     restart: unless-stopped

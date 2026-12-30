@@ -13,6 +13,7 @@ server.log
 torchinductor_*/
 cache/
 example/
+experiments/
 scripts/
 tests/
 README.md
@@ -21,6 +22,6 @@ docker-compose.example.yml
 models/insightface/_runtime_models/
 models/insightface/models/buffalo_l/
 models/qa-clip/
-models/embeddinggemma-2/onnx/*_fp16.*
-models/embeddinggemma-2/onnx/*_q4*
-models/embeddinggemma-2/onnx/audio_*
+models/embeddinggemma-2/
+models/wemm-embedding-2b/ov/fp32/
+models/wemm-embedding-2b/ov/build_manifest.json
