@@ -7,16 +7,22 @@ import cv2
 import numpy as np
 import pytest
 
-from app.config import PROJECT_ROOT, EngineSettings
+from app.config import (
+    DEFAULT_EMBEDDING_MAX_PIXELS,
+    DEFAULT_EMBEDDING_MIN_PIXELS,
+    EMBEDDING_DIMS,
+    PROJECT_ROOT,
+    EngineSettings,
+)
 from app.engine import ResidentAIEngine
 
-MODEL_DIR = PROJECT_ROOT / "models" / "embeddinggemma-2" / "onnx"
+MODEL_DIR = PROJECT_ROOT / "models" / "wemm-embedding-2b" / "ov"
 FACE_DIR = PROJECT_ROOT / "models" / "insightface" / "models" / "antelopev2"
 
 
 @pytest.mark.skipif(
-    not (MODEL_DIR / "model_quantized.onnx").is_file() or not FACE_DIR.is_dir(),
-    reason="Local EmbeddingGemma 2 or InsightFace models missing",
+    not (MODEL_DIR / "backbone.xml").is_file() or not FACE_DIR.is_dir(),
+    reason="Local WeMM-Embedding-2B or InsightFace models missing",
 )
 def test_resident_engine_all_four_modalities_concurrent() -> None:
     async def _run() -> None:
@@ -26,10 +32,13 @@ def test_resident_engine_all_four_modalities_concurrent() -> None:
             insightface_root=PROJECT_ROOT / "models" / "insightface",
             insightface_model_root=PROJECT_ROOT / "models" / "insightface" / "models",
             ov_cache_dir=PROJECT_ROOT / "cache" / "openvino",
-            max_soft_tokens=280,
-            text_prompt_prefix="task: search result | query: ",
-            text_context_length=512,
-            prefer_int8=True,
+            embedding_device="CPU",
+            embedding_vision_device="",
+            embedding_backbone_device="",
+            embedding_min_pixels=DEFAULT_EMBEDDING_MIN_PIXELS,
+            embedding_max_pixels=DEFAULT_EMBEDDING_MAX_PIXELS,
+            text_prompt_prefix="",
+            text_context_length=8192,
             embedding_num_streams=2,
             text_max_batch_size=8,
             text_batch_wait_seconds=0.002,
@@ -61,10 +70,10 @@ def test_resident_engine_all_four_modalities_concurrent() -> None:
             txt_tasks = [
                 engine.get_text_embedding_async(q)
                 for q in [
-                    "golden sunset over blue ocean",
-                    "financial spreadsheet receipt",
+                    "海边日落",
+                    "超市购物小票",
                     "一只橘猫坐在窗台上看风景",
-                    "snowy mountain peak sunrise",
+                    "雪山日出",
                 ]
             ]
             results = await asyncio.gather(
@@ -76,7 +85,7 @@ def test_resident_engine_all_four_modalities_concurrent() -> None:
             txt_embs, img_emb, ocr_res, face_res = results[:4], results[4], results[5], results[6]
 
             for emb in [*txt_embs, img_emb]:
-                assert len(emb) == 768
+                assert len(emb) == EMBEDDING_DIMS == 512
                 assert abs(float(np.linalg.norm(emb)) - 1.0) < 1e-4
                 assert np.isfinite(emb).all()
 
@@ -87,7 +96,7 @@ def test_resident_engine_all_four_modalities_concurrent() -> None:
             # /restart keeps all resident models warm
             engine.release_models_for_restart()
             quick = await engine.get_text_embedding_async("post restart check")
-            assert len(quick) == 768 and np.isfinite(quick).all()
+            assert len(quick) == 512 and np.isfinite(quick).all()
         finally:
             await engine.shutdown()
 
